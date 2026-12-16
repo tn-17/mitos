@@ -11,6 +11,7 @@ mod configuration;
 mod draft_policy;
 mod drafts;
 mod events;
+mod headless;
 mod input;
 mod interactive;
 mod lsp;
@@ -24,6 +25,7 @@ mod startup;
 
 pub(crate) use draft_policy::{recover_policy, DraftAccess};
 pub(crate) use drafts::recover;
+pub use headless::{Headless, PendingEvent};
 
 use crate::{
     compositor::{self, Compositor},

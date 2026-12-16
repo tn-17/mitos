@@ -1,9 +1,60 @@
 //! Present host actions returned by the editor’s inbound LSP dispatcher.
-use super::App;
+use super::{App, ArcSwap, Compositor, Config, Editor, Headless};
 use crate::ui;
 use lsp_client::UriExt as _;
 use lsp_client::{lsp, LanguageServerId};
 use serde_json::json;
+use view::{features::lsp_progress::ProgressUpdate, handlers::lsp::HostAction};
+
+fn show_progress(editor: &mut Editor, compositor: &Compositor, update: ProgressUpdate) {
+    if !compositor.has_component::<ui::Prompt>() && editor.config().lsp.progress.enable {
+        if let Some(message) = update.message {
+            editor.set_status(message);
+        } else if update.completed {
+            editor.clear_status();
+        }
+    }
+}
+
+fn show_message(editor: &mut Editor, config: &ArcSwap<Config>, params: lsp::ShowMessageParams) {
+    if config.load().editor.lsp.messages.enable {
+        match params.typ {
+            lsp::MessageType::ERROR => editor.set_error(|| params.message),
+            lsp::MessageType::WARNING => editor.set_warning(|| params.message),
+            _ => editor.set_status(params.message),
+        }
+    }
+}
+
+impl Headless {
+    pub(super) async fn handle_language_server_message(
+        &mut self,
+        call: lsp_client::Call,
+        server_id: LanguageServerId,
+    ) {
+        match self
+            .editor
+            .handle_language_server_message(call, server_id)
+            .await
+        {
+            Some(HostAction::Progress(update)) => {
+                show_progress(&mut self.editor, &self.compositor, update);
+            }
+            Some(HostAction::ShowMessage(params)) => {
+                show_message(&mut self.editor, &self.config, params);
+            }
+            // The embedding host owns modal choices, navigation and external launches.
+            Some(HostAction::ShowMessageRequest { reply, .. }) => {
+                reply.complete(&self.editor, Ok(serde_json::Value::Null));
+            }
+            Some(HostAction::ShowDocument { reply, .. }) => {
+                let result = lsp::ShowDocumentResult { success: false };
+                reply.complete(&self.editor, Ok(json!(result)));
+            }
+            None => {}
+        }
+    }
+}
 
 impl<B: tui::backend::Backend + tui::backend::BackendExt> App<B>
 where
@@ -14,25 +65,16 @@ where
         call: lsp_client::Call,
         server_id: LanguageServerId,
     ) {
-        use view::handlers::lsp::HostAction;
         match self
             .editor
             .handle_language_server_message(call, server_id)
             .await
         {
             Some(HostAction::Progress(update)) => {
-                if !self.compositor.has_component::<ui::Prompt>()
-                    && self.editor.config().lsp.progress.enable
-                {
-                    if let Some(message) = update.message {
-                        self.editor.set_status(message);
-                    } else if update.completed {
-                        self.editor.clear_status();
-                    }
-                }
+                show_progress(&mut self.editor, &self.compositor, update);
             }
             Some(HostAction::ShowMessage(params)) => {
-                self.handle_show_message(params.typ, params.message);
+                show_message(&mut self.editor, &self.config, params);
             }
             Some(HostAction::ShowMessageRequest {
                 message,
@@ -62,16 +104,6 @@ where
                 reply.complete(&self.editor, Ok(json!(result)));
             }
             None => {}
-        }
-    }
-
-    fn handle_show_message(&mut self, message_type: lsp::MessageType, message: String) {
-        if self.config.load().editor.lsp.messages.enable {
-            match message_type {
-                lsp::MessageType::ERROR => self.editor.set_error(|| message),
-                lsp::MessageType::WARNING => self.editor.set_warning(|| message),
-                _ => self.editor.set_status(message),
-            }
         }
     }
 

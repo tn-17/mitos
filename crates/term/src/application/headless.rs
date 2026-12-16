@@ -1,0 +1,398 @@
+//! Editor and presentation services for a host that owns input, drawing and the runtime.
+
+use std::sync::Arc;
+
+use arc_swap::{access::Map, ArcSwap};
+use futures_util::StreamExt;
+use tokio::sync::mpsc::{self, UnboundedSender};
+use ui_core::input::Event;
+use view::{
+    callbacks::CallbackOutcome,
+    editor::{ConfigRequests, EditorEvent},
+    graphics::Rect,
+    handlers::Handlers,
+    Editor,
+};
+use workspace::trust::{self, ImplicitTrustLevel, WorkspaceTrust};
+
+use crate::{
+    compositor::{Compositor, Context, InteractionState},
+    config::{self, Config, ConfigEvent},
+    handlers,
+    job::{Callback, Jobs},
+    keymap::Keymaps,
+    ui::EditorView,
+};
+
+pub struct Headless {
+    pub editor: Editor,
+    pub compositor: Compositor,
+    pub interaction: InteractionState,
+    pub jobs: Jobs,
+    pub config: Arc<ArcSwap<Config>>,
+    pub(crate) updates: UnboundedSender<ConfigEvent>,
+    _presentation_hooks: event::HookRegistration,
+}
+
+/// Apply a selected event to its originating application before waiting again.
+#[must_use]
+pub enum PendingEvent {
+    Callback(Callback),
+    Required(anyhow::Result<Option<Callback>>),
+    Editor(EditorEvent),
+}
+
+impl Headless {
+    /// Construct independent services without opening a document or consulting user settings.
+    pub fn new(mut config: Config, area: Rect) -> Self {
+        config.editor.files.watch.enable = false;
+        config.editor.files.watch.watch_vcs = false;
+        config.editor.files.reload.poll.enable = false;
+        config.editor.files.editor_config = false;
+        let config = Arc::new(ArcSwap::from_pointee(config));
+        let mut jobs = Jobs::new();
+        // Interactive expansion must fail immediately, not wait for a terminal owner.
+        jobs.interactive_requests.close();
+        let mut handlers = Handlers::new(&config.load().editor, jobs.editor_callback_sender());
+        // Both command and editor configuration requests are unsupported by a fixed host.
+        let (updates, _) = mpsc::unbounded_channel();
+        handlers.config_requests = Some(ConfigRequests::new(|_| {
+            anyhow::bail!("Embedded editor configuration is fixed")
+        }));
+        handlers::register_hooks(handlers.events());
+        let trust = WorkspaceTrust::new(
+            trust::Config {
+                level: ImplicitTrustLevel::None,
+                prompt: false,
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let editor = Editor::new(
+            area,
+            Arc::new(theme::Loader::new(
+                loader::theme::Resources::new(Vec::new()),
+            )),
+            Arc::new(ArcSwap::from_pointee(language::Loader::default())),
+            Arc::new(Map::new(config.clone(), |c: &Config| &c.editor)),
+            handlers,
+            trust,
+        );
+        let mut compositor = Compositor::new(area);
+        let presentation_hooks =
+            handlers::bind_editor(&editor, jobs.sender(), compositor.prompt_sessions());
+        let keys = Box::new(Map::new(config.clone(), |c: &Config| &c.keys));
+        compositor.push(Box::new(EditorView::new(Keymaps::new(keys))));
+        Self {
+            editor,
+            compositor,
+            interaction: InteractionState::default(),
+            jobs,
+            config,
+            updates,
+            _presentation_hooks: presentation_hooks,
+        }
+    }
+
+    /// Return whether the compositor consumed the host's input.
+    pub fn dispatch(&mut self, event: &Event) -> bool {
+        if self.editor.should_close() {
+            return false;
+        }
+        self.jobs.smooth_scroll.finish(&mut self.editor);
+        if let Event::Resize(width, height) = *event {
+            self.compositor.resize(Rect::new(0, 0, width, height));
+        }
+        let handled = self.handle_input(event);
+        self.jobs.smooth_scroll.shown = None;
+        self.run_ready_barriers();
+        handled
+    }
+
+    fn handle_input(&mut self, event: &Event) -> bool {
+        self.compositor.handle_event(
+            event,
+            &mut Context {
+                config: config::Context {
+                    current: &self.config.load(),
+                    updates: &self.updates,
+                },
+                editor: &mut self.editor,
+                interaction: &mut self.interaction,
+                jobs: &mut self.jobs,
+                scroll: None,
+                image_picker: None,
+                is_cursor_owner: false,
+            },
+        )
+    }
+
+    /// Cancellation-safe selection for use alongside the host's input stream. Do not
+    /// run callbacks or dispatch protocol messages inside the cancellable wait.
+    pub async fn wait(&mut self) -> PendingEvent {
+        tokio::select! {
+            Some(callback) = self.jobs.callbacks.recv() => PendingEvent::Callback(callback),
+            Some(result) = self.jobs.wait_futures.next() => PendingEvent::Required(result),
+            event = self.editor.wait_event() => PendingEvent::Editor(event),
+        }
+    }
+
+    /// Finish one selected event, returning whether the host should redraw.
+    pub async fn apply(&mut self, event: PendingEvent) -> bool {
+        let redraw = match event {
+            PendingEvent::Callback(callback) => self.apply_callback(Ok(Some(callback))),
+            PendingEvent::Required(result) => {
+                let redraw = self.apply_callback(result);
+                // Even a job with no callback can release a deferred view change.
+                redraw || self.jobs.wait_futures.is_empty()
+            }
+            PendingEvent::Editor(event) => self.apply_editor_event(event).await,
+        };
+        self.run_ready_barriers();
+        redraw
+    }
+
+    fn run_ready_barriers(&mut self) {
+        if self.jobs.wait_futures.is_empty() {
+            self.editor.run_after_writes();
+        }
+    }
+
+    fn apply_callback(&mut self, result: anyhow::Result<Option<Callback>>) -> bool {
+        self.jobs.handle_callback(
+            config::Context {
+                current: &self.config.load(),
+                updates: &self.updates,
+            },
+            &mut self.editor,
+            &mut self.interaction,
+            &mut self.compositor,
+            result,
+        ) != CallbackOutcome::None
+    }
+
+    async fn apply_editor_event(&mut self, event: EditorEvent) -> bool {
+        match event {
+            EditorEvent::DocumentSaved(Ok(write)) => self.editor.complete_document_write(&write),
+            EditorEvent::DocumentSaved(Err(error)) => self.editor.set_error(|| error.to_string()),
+            EditorEvent::WorkspaceTrust(request) => {
+                view::features::workspace_trust::dismiss_request(&mut self.editor, &request);
+            }
+            EditorEvent::WorkspaceEditConfirmation(request) => {
+                handlers::workspace_edit::prompt(&mut self.editor, &mut self.compositor, request);
+            }
+            EditorEvent::ReloadConfirmation(request) => {
+                handlers::auto_reload::prompt_reload_modified(&mut self.compositor, request);
+            }
+            EditorEvent::Completion(update) => {
+                handlers::completion::apply_update(&mut self.editor, &mut self.compositor, update);
+            }
+            EditorEvent::Navigation(update) => handlers::navigation::show(
+                &mut self.editor,
+                &mut self.compositor,
+                &mut self.jobs,
+                update,
+            ),
+            EditorEvent::Hover(update) => {
+                handlers::hover::show(&mut self.editor, &mut self.compositor, update);
+            }
+            EditorEvent::BlameDetails(update) => crate::ui::blame::show(
+                &mut self.editor,
+                &mut self.compositor,
+                update,
+                &self.config.load(),
+            ),
+            EditorEvent::SignatureHelp(update) => handlers::signature_help::show_signature_help(
+                &mut self.editor,
+                &mut self.compositor,
+                update,
+            ),
+            EditorEvent::ConfigEvent(_) => return false,
+            EditorEvent::LanguageServerMessage((id, call)) => {
+                self.handle_language_server_message(call, id).await;
+            }
+            EditorEvent::DebuggerEvent((id, payload)) => {
+                return self.editor.handle_debugger_event(id, payload).await;
+            }
+            EditorEvent::Redraw => self.editor.begin_frame(),
+            EditorEvent::IdleTimer => {
+                self.editor.clear_idle_timer();
+                return !self.editor.should_close() && self.handle_input(&Event::IdleTimeout);
+            }
+        }
+        true
+    }
+
+    /// Continue servicing reverse requests and follow-up callbacks until all
+    /// accepted writes and required jobs finish, even if individual steps fail.
+    pub async fn close(&mut self) -> Vec<anyhow::Error> {
+        let mut errors = Vec::new();
+        self.editor.cancel_after_writes();
+        while !self.jobs.wait_futures.is_empty()
+            || self.editor.has_pending_writes()
+            || !self.jobs.callbacks.is_empty()
+        {
+            let result = match self.wait().await {
+                PendingEvent::Callback(callback) => Ok(Some(callback)),
+                PendingEvent::Required(result) => result,
+                PendingEvent::Editor(EditorEvent::DocumentSaved(Err(error))) => {
+                    errors.push(error);
+                    continue;
+                }
+                PendingEvent::Editor(EditorEvent::WorkspaceEditConfirmation(request)) => {
+                    request.resolve(&mut self.editor, false);
+                    continue;
+                }
+                PendingEvent::Editor(event) => {
+                    self.apply_editor_event(event).await;
+                    continue;
+                }
+            };
+            if let Err(error) = self.jobs.try_handle_callback(
+                config::Context {
+                    current: &self.config.load(),
+                    updates: &self.updates,
+                },
+                &mut self.editor,
+                &mut self.interaction,
+                &mut self.compositor,
+                result,
+            ) {
+                errors.push(error);
+            }
+        }
+        self.editor.close_language_servers(None).await;
+        errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::Job;
+    use editor_core::Rope;
+    use futures_util::FutureExt;
+    use view::editor::Action;
+
+    fn application() -> Headless {
+        let mut config = Config::default();
+        config.editor.lsp.enable = false;
+        Headless::new(config, Rect::new(0, 0, 80, 24))
+    }
+
+    #[tokio::test]
+    async fn selected_callback_waits_for_apply_and_idle_is_one_shot() {
+        let mut app = application();
+        app.editor.clear_idle_timer();
+        app.editor.begin_frame();
+        assert!(app.wait().now_or_never().is_none());
+        app.editor.redraw().request();
+        let redraw = app.wait().await;
+        assert!(matches!(redraw, PendingEvent::Editor(EditorEvent::Redraw)));
+        assert!(app.apply(redraw).await);
+        assert!(app.wait().now_or_never().is_none());
+        app.jobs
+            .sender()
+            .send(|_, cx| cx.editor.exit_code = 7)
+            .await;
+        let event = app.wait().await;
+        assert_eq!(app.editor.exit_code, 0);
+        assert!(app.apply(event).await);
+        assert_eq!(app.editor.exit_code, 7);
+        app.editor
+            .idle_timer
+            .as_mut()
+            .reset(tokio::time::Instant::now());
+        let idle = app.wait().await;
+        assert!(matches!(idle, PendingEvent::Editor(EditorEvent::IdleTimer)));
+        app.apply(idle).await;
+        assert!(app.wait().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn required_jobs_release_or_cancel_deferred_actions() -> anyhow::Result<()> {
+        let mut app = application();
+        app.jobs
+            .add(Job::new(async { Ok(()) }).wait_before_exiting());
+        app.jobs.after_writes(
+            &mut app.editor,
+            Box::new(|editor| {
+                editor.exit_code = 1;
+                Ok(())
+            }),
+        )?;
+        while !app.jobs.wait_futures.is_empty() {
+            let event = app.wait().await;
+            assert_eq!(app.editor.exit_code, 0);
+            app.apply(event).await;
+        }
+        assert_eq!(app.editor.exit_code, 1);
+        app.jobs
+            .add(Job::new(async { anyhow::bail!("save failed") }).wait_before_exiting());
+        app.jobs.after_writes(
+            &mut app.editor,
+            Box::new(|editor| {
+                editor.exit_code = 2;
+                Ok(())
+            }),
+        )?;
+        while !app.jobs.wait_futures.is_empty() {
+            let event = app.wait().await;
+            app.apply(event).await;
+        }
+        assert!(app.editor.is_err());
+        assert_eq!(app.editor.exit_code, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_followup_jobs_and_writes_across_documents() -> anyhow::Result<()> {
+        let mut app = application();
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let a = app
+            .editor
+            .new_file_from_rope(Rope::from("first\n"), Action::VerticalSplit);
+        let b = app
+            .editor
+            .new_file_from_rope(Rope::from("second\n"), Action::HorizontalSplit);
+        app.editor.save(a, Some(first.clone()), false)?;
+        let target = second.clone();
+        app.jobs
+            .sender()
+            .send(move |_, cx| {
+                cx.jobs.add(
+                    Job::with_callback(async move {
+                        Ok(Callback::Ui(Box::new(move |_, cx| {
+                            cx.editor.save(b, Some(target), false)?;
+                            anyhow::bail!("follow-up failed")
+                        })))
+                    })
+                    .wait_before_exiting(),
+                );
+            })
+            .await;
+        app.jobs
+            .add(Job::new(async { anyhow::bail!("job failed") }).wait_before_exiting());
+        let mut errors: Vec<_> = app
+            .close()
+            .await
+            .into_iter()
+            .map(|e| e.to_string())
+            .collect();
+        errors.sort();
+        assert_eq!(errors, ["follow-up failed", "job failed"]);
+        assert_eq!(std::fs::read_to_string(&first)?, "first\n");
+        assert_eq!(std::fs::read_to_string(&second)?, "second\n");
+        assert_eq!(
+            app.editor.document(a).unwrap().path(),
+            Some(first.as_path())
+        );
+        assert_eq!(
+            app.editor.document(b).unwrap().path(),
+            Some(second.as_path())
+        );
+        Ok(())
+    }
+}
