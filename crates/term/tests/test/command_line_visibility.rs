@@ -94,6 +94,7 @@ async fn auto_command_line_reclaims_a_row_and_restores_statuslines() -> anyhow::
                 for (input, expected) in [
                     (":echo hello", ":echo hello"),
                     ("/hello", "search [regex]:hello"),
+                    ("?hello", "reverse search [regex]:hello"),
                     ("/hello<A-r>", "search [literal]:hello"),
                     ("/hello<A-r><A-r>", "search [regex]:hello"),
                 ] {
