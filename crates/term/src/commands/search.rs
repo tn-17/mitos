@@ -44,9 +44,13 @@ fn searcher(cx: &mut Context, direction: Direction) {
         Movement::Move
     };
 
+    let label = match direction {
+        Direction::Forward => "search:",
+        Direction::Backward => "reverse search:",
+    };
     ui::search_prompt(
         cx,
-        "search:".into(),
+        label.into(),
         Some(reg),
         ui::completers::none,
         move |cx, query, _, event| {
