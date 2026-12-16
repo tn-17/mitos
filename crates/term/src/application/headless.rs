@@ -44,16 +44,29 @@ pub enum PendingEvent {
 
 impl Headless {
     /// Construct independent services without opening a document or consulting user settings.
-    pub fn new(mut config: Config, area: Rect) -> Self {
-        config.editor.files.watch.enable = false;
+    pub fn new(config: Config, area: Rect) -> Self {
+        Self::with_file_watching(config, area, false)
+    }
+
+    /// Watch opened documents, including files outside the process workspace.
+    /// External changes reload clean buffers and warn without discarding dirty edits.
+    pub fn workspace(config: Config, area: Rect) -> Self {
+        Self::with_file_watching(config, area, true)
+    }
+
+    fn with_file_watching(mut config: Config, area: Rect, enabled: bool) -> Self {
+        config.editor.files.watch.enable = enabled;
         config.editor.files.watch.watch_vcs = false;
-        config.editor.files.reload.poll.enable = false;
+        config.editor.files.reload.enable = enabled;
+        config.editor.files.reload.poll.enable = enabled;
+        config.editor.files.reload.prompt_if_modified = false;
         config.editor.files.editor_config = false;
         let config = Arc::new(ArcSwap::from_pointee(config));
         let mut jobs = Jobs::new();
         // Interactive expansion must fail immediately, not wait for a terminal owner.
         jobs.interactive_requests.close();
         let mut handlers = Handlers::new(&config.load().editor, jobs.editor_callback_sender());
+        handlers.watch_open_documents_only = true;
         // Both command and editor configuration requests are unsupported by a fixed host.
         let (updates, _) = mpsc::unbounded_channel();
         handlers.config_requests = Some(ConfigRequests::new(|_| {
@@ -227,6 +240,7 @@ impl Headless {
     /// accepted writes and required jobs finish, even if individual steps fail.
     pub async fn close(&mut self) -> Vec<anyhow::Error> {
         let mut errors = Vec::new();
+        self.editor.stop_file_watching();
         self.editor.cancel_after_writes();
         while !self.jobs.wait_futures.is_empty()
             || self.editor.has_pending_writes()
@@ -278,6 +292,71 @@ mod tests {
         let mut config = Config::default();
         config.editor.lsp.enable = false;
         Headless::new(config, Rect::new(0, 0, 80, 24))
+    }
+
+    #[tokio::test]
+    async fn workspace_reloads_clean_files_and_preserves_dirty_edits() -> anyhow::Result<()> {
+        use std::{fs, time::Duration};
+        use view::file_watcher::{CanonicalPathBuf, Event, EventType, Events};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join(".hidden.txt");
+        fs::write(&path, "initial\n")?;
+        let mut config = Config::default();
+        config.editor.lsp.enable = false;
+        let mut app = Headless::workspace(config, Rect::new(0, 0, 80, 24));
+        let id = app.editor.open(&path, Action::VerticalSplit)?;
+        let events = Events::from(vec![Event {
+            path: CanonicalPathBuf::assert_canonicalized(&path),
+            ty: EventType::Modified,
+        }]);
+        let change = |editor: &mut Editor, text: &str| -> anyhow::Result<()> {
+            let saved = editor.document(id).unwrap().last_saved_time();
+            fs::write(&path, text)?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(saved + Duration::from_secs(10))?;
+            editor.handle_file_events(&events);
+            Ok(())
+        };
+        change(&mut app.editor, "updated\n")?;
+        let doc = app.editor.document(id).unwrap();
+        assert_eq!(doc.text(), "updated\n");
+        assert!(!doc.is_modified());
+        let saved = doc.last_saved_time();
+
+        let (view, doc) = view::current!(app.editor);
+        let edit = editor_core::Transaction::change(
+            doc.text(),
+            std::iter::once((0, 0, Some("local ".into()))),
+        );
+        view::editing::apply(doc, &edit, view.id).unwrap();
+        doc.commit_changes();
+        view.sync_changes(doc);
+        change(&mut app.editor, "external\n")?;
+        let doc = app.editor.document(id).unwrap();
+        assert_eq!(doc.text(), "local updated\n");
+        assert!(doc.is_modified());
+        assert_eq!(doc.last_saved_time(), saved);
+        let (message, severity) = app.editor.get_status().unwrap();
+        assert_eq!(*severity, diagnostics::Severity::Warning);
+        assert!(message.contains("changed externally"));
+        assert!(view::features::auto_reload::next_reload_request(&mut app.editor).is_none());
+        assert_eq!(fs::read_to_string(&path)?, "external\n");
+
+        let deletion = Events::from(vec![Event {
+            path: CanonicalPathBuf::assert_canonicalized(&path),
+            ty: EventType::Delete,
+        }]);
+        fs::remove_file(&path)?;
+        app.editor.handle_file_events(&deletion);
+        assert_eq!(app.editor.document(id).unwrap().text(), "local updated\n");
+        assert!(app.editor.get_status().unwrap().0.contains("deleted"));
+        assert!(app.close().await.is_empty());
+        assert!(!app.editor.file_watcher.is_watching(&path));
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[tokio::test]

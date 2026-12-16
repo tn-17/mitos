@@ -175,7 +175,7 @@ impl WatchFilter {
     }
 
     pub(super) fn with_extra_files(mut self, files: impl Iterator<Item = PathBuf>) -> Self {
-        if self.config.watch_vcs {
+        if self.config.watch_vcs || self.config.files_only {
             self.extra_files = files.collect();
         }
         self
@@ -183,6 +183,19 @@ impl WatchFilter {
 
     /// Include explicit VCS paths without excluding source files beside watched files.
     fn extra_path(&self, path: &Path, is_dir: Option<bool>) -> Option<bool> {
+        if self.config.files_only {
+            // The sorted file union groups descendants together. Traverse only
+            // ancestors of open files, including normally ignored paths.
+            let index = self
+                .extra_files
+                .partition_point(|file| file.as_path() < path);
+            return Some(
+                !self
+                    .extra_files
+                    .get(index)
+                    .is_some_and(|file| file.starts_with(path)),
+            );
+        }
         if self
             .extra_paths
             .iter()
@@ -538,6 +551,28 @@ mod tests {
         assert!(filter.ignore_path_rec(Path::new("/repo/target/deep/foo.rs"), Some(false)));
         assert!(!filter.ignore_path_rec(Path::new("/repo/src/main.rs"), Some(false)));
     }
+    #[test]
+    fn open_file_filter_includes_hidden_ancestors_but_excludes_siblings() {
+        use super::{Options, WatchFilter};
+        use filesentry::Filter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("target/.hidden/file");
+        let options = Options {
+            files_only: true,
+            watch_vcs: false,
+            git_global: false,
+            ..Options::default()
+        };
+        let filter = WatchFilter::new(&options, root, std::iter::empty())
+            .with_extra_files([root.join("another"), file.clone()].into_iter());
+        assert!(!filter.ignore_path_rec(&file, Some(false)));
+        assert!(!filter.ignore_path(file.parent().unwrap(), Some(true)));
+        assert!(filter.ignore_path(&file.with_extension("bak"), Some(false)));
+        assert!(filter.ignore_path_rec(&root.join("src"), Some(true)));
+    }
+
     #[test]
     fn filters_nested_ignores_hidden_paths_depth_and_independent_roots() {
         use super::{Options, WatchFilter};

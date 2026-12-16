@@ -48,6 +48,8 @@ pub(crate) struct DocumentServices {
 pub struct Handlers {
     /// Host destination consumed at editor construction; absent for a headless event receiver.
     pub config_requests: Option<crate::editor::ConfigRequests>,
+    /// Bind native watches to open files instead of recursively watching the workspace.
+    pub watch_open_documents_only: bool,
     pub(crate) presentations: crate::presentation::Inbox,
     events: event::EventHub,
     document_hooks: Arc<OnceLock<DocumentServices>>,
@@ -118,6 +120,7 @@ impl Handlers {
         let (status, status_messages) = event::status::StatusSender::channel();
         Self {
             config_requests: None,
+            watch_open_documents_only: false,
             events,
             document_hooks,
             lsp_progress: Default::default(),

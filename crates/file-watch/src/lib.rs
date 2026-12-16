@@ -20,6 +20,8 @@ use filter::WatchFilter;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub enable: bool,
+    /// Watch only explicitly requested files, never the surrounding workspace.
+    pub files_only: bool,
     pub watch_vcs: bool,
     pub require_workspace: bool,
     pub hidden: bool,
@@ -35,6 +37,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             enable: true,
+            files_only: false,
             watch_vcs: true,
             require_workspace: true,
             hidden: true,
@@ -109,6 +112,18 @@ fn metadata_paths(path: &Path) -> [PathBuf; 2] {
 }
 
 impl Watcher {
+    pub fn files_only(&self) -> bool {
+        self.config.files_only
+    }
+
+    /// Release native resources and invalidate callbacks already queued by the host.
+    pub fn shutdown(&mut self) {
+        self.config.enable = false;
+        self.generation = Arc::new(());
+        self.watcher = None;
+        self.active_roots.clear();
+    }
+
     /// Whether a native backend is active; individual roots may still be starting.
     pub fn is_running(&self) -> bool {
         self.watcher.is_some()
@@ -157,10 +172,15 @@ impl Watcher {
         self.active_roots.clear();
         self.workspace = workspace;
         self.filter = self.build_filter();
-        let has_metadata = config.watch_vcs && !self.extra_watched_paths.is_empty();
-        if !config.enable
-            || (config.require_workspace && no_workspace && self.roots.is_empty() && !has_metadata)
-        {
+        let has_paths = if config.files_only {
+            !self.extra_watched_files.is_empty()
+        } else {
+            !config.require_workspace
+                || !no_workspace
+                || !self.roots.is_empty()
+                || (config.watch_vcs && !self.extra_watched_paths.is_empty())
+        };
+        if !config.enable || !has_paths {
             return;
         }
         let watcher = match filesentry::Watcher::new() {
@@ -182,13 +202,15 @@ impl Watcher {
                 })
                 .is_ok()
         });
-        if !config.require_workspace || !no_workspace {
-            self.watch_root(&watcher, self.workspace.clone());
+        if !config.files_only {
+            if !config.require_workspace || !no_workspace {
+                self.watch_root(&watcher, self.workspace.clone());
+            }
+            for root in self.roots.clone() {
+                self.watch_root(&watcher, root);
+            }
         }
-        for root in self.roots.clone() {
-            self.watch_root(&watcher, root);
-        }
-        if config.watch_vcs {
+        if config.watch_vcs || config.files_only {
             for (path, _) in self.extra_watched_paths.clone() {
                 // Watch an existing ancestor so index creation and atomic replacement work too.
                 let Some(root) = path
@@ -258,7 +280,11 @@ impl Watcher {
 
     /// Project requested paths, releasing roots no longer demanded by any owner.
     /// Unchanged unions keep the native watcher and queued generation alive.
-    pub fn set_paths(&mut self, demand: Demand) {
+    pub fn set_paths(&mut self, mut demand: Demand) {
+        if self.config.files_only {
+            demand.roots.clear();
+            demand.metadata.clear();
+        }
         let mut roots: Vec<_> = demand
             .roots
             .into_iter()

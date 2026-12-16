@@ -62,6 +62,8 @@ pub(super) struct FileState {
     // The last read or successful save, used to detect external changes.
     last_saved_time: SystemTime,
     last_saved_revision: usize,
+    // A new file has initial buffer text but no corresponding bytes on disk.
+    missing_on_open: bool,
     // External change already surfaced while the document remains modified.
     auto_reload_seen_mtime: Option<SystemTime>,
 }
@@ -177,6 +179,7 @@ impl FileContents {
         doc.file.path = Some(self.path);
         doc.file.binary = binary;
         doc.file.readonly = self.readonly;
+        doc.file.missing_on_open = self.stamp.is_none();
         if let Some((_, Some(modified))) = self.stamp {
             doc.file.last_saved_time = modified;
         }
@@ -212,6 +215,7 @@ impl FileState {
             readonly: false,
             last_saved_time: SystemTime::now(),
             last_saved_revision: 0,
+            missing_on_open: false,
             auto_reload_seen_mtime: None,
         }
     }
@@ -344,6 +348,7 @@ impl Document {
         // we clone and move text + path into the future so that we asynchronously save the current
         // state without blocking any further edits.
         let snapshot = self.snapshot();
+        let create_new = self.file.missing_on_open && path.is_none() && !force;
 
         let path = match path {
             Some(path) => stdx::path::canonicalize(path),
@@ -412,7 +417,7 @@ impl Document {
                 Err(err) => return Err(err.into()),
             };
             let must_copy = is_hardlink || is_symlink;
-            let backup = if path.exists() && atomic_save {
+            let backup = if !create_new && atomic_save && path.exists() {
                 let path_ = write_path.clone();
                 // hacks: we use tempfile to handle the complex task of creating
                 // non clobbered temporary path for us we don't want
@@ -445,7 +450,13 @@ impl Document {
             };
 
             let write_result: anyhow::Result<_> = async {
-                let mut dst = tokio::fs::File::create(&write_path).await?;
+                // Do not replace a file created after the save was queued, even
+                // if it has the same timestamp as our initial buffer.
+                let mut dst = if create_new {
+                    tokio::fs::File::create_new(&path).await?
+                } else {
+                    tokio::fs::File::create(&write_path).await?
+                };
                 to_writer(&mut dst, encoding_with_bom_info, text).await?;
                 // Ignore ENOTSUP/EOPNOTSUPP (Operation not supported) errors from sync_all()
                 // This is known to occur on SMB filesystems on macOS where fsync is not supported
@@ -538,6 +549,54 @@ impl Document {
         self.file.binary
     }
 
+    /// Compare an editor-owned file with its last opened, reloaded or written
+    /// snapshot, even when filesystem timestamps cannot distinguish changes.
+    pub fn disk_matches_saved(&self) -> io::Result<bool> {
+        use std::io::BufRead;
+
+        let (Some(path), Some(saved)) = (self.path(), &self.breakpoint_saved_text) else {
+            return Ok(false);
+        };
+        let metadata = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(self.file.missing_on_open);
+            }
+            Err(err) => return Err(err),
+        };
+        if self.file.missing_on_open || !metadata.is_file() {
+            return Ok(false);
+        }
+
+        if self.encoding() != encoding::UTF_8 {
+            let disk = read_file(&mut std::fs::File::open(path)?, None)?;
+            return Ok(!disk.binary
+                && disk.encoding == self.encoding()
+                && disk.has_bom == self.file.has_bom
+                && &disk.text == saved);
+        }
+
+        // Compare UTF-8 in bounded reads without decoding a second rope.
+        let bom = if self.file.has_bom { "\u{feff}" } else { "" };
+        if metadata.len() != (saved.len() + bom.len()) as u64 {
+            return Ok(false);
+        }
+        let mut reader = io::BufReader::new(std::fs::File::open(path)?);
+        for chunk in std::iter::once(bom).chain(saved.chunks()) {
+            let mut bytes = chunk.as_bytes();
+            while !bytes.is_empty() {
+                let buf = reader.fill_buf()?;
+                let n = buf.len().min(bytes.len());
+                if n == 0 || buf[..n] != bytes[..n] {
+                    return Ok(false);
+                }
+                reader.consume(n);
+                bytes = &bytes[n..];
+            }
+        }
+        Ok(reader.fill_buf()?.is_empty())
+    }
+
     /// Filesystem modification time recorded by the last read or successful save.
     pub fn last_saved_time(&self) -> SystemTime {
         self.file.last_saved_time
@@ -625,6 +684,7 @@ impl Document {
             self.detect_language(&loader);
         }
         self.reset_modified();
+        self.file.missing_on_open = false;
         self.pickup_last_saved_time();
         self.refresh_settings();
 
@@ -697,6 +757,7 @@ impl Document {
             rev
         );
         self.file.last_saved_revision = rev;
+        self.file.missing_on_open = false;
         self.file.last_saved_time = save_time;
         self.file.auto_reload_seen_mtime = None;
     }

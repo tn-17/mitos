@@ -54,6 +54,7 @@ fn options(config: &WatchConfig, root: &Path) -> file_watch::Options {
     let root = stdx::path::canonicalize_existing(root);
     file_watch::Options {
         enable: config.enable,
+        files_only: false,
         watch_vcs: config.watch_vcs,
         require_workspace: config.require_workspace,
         hidden: config.hidden,
@@ -78,9 +79,36 @@ impl Watcher {
         workspace: &workspace::ResolvedWorkspace,
         callbacks: EditorCallbackSender,
     ) -> Self {
-        let root = workspace.root();
+        Self::with_options(options(config, workspace.root()), workspace, callbacks)
+    }
+
+    pub(crate) fn for_documents(
+        enable: bool,
+        workspace: &workspace::ResolvedWorkspace,
+        callbacks: EditorCallbackSender,
+    ) -> Self {
+        Self::with_options(
+            file_watch::Options {
+                enable,
+                files_only: true,
+                watch_vcs: false,
+                ignore: false,
+                git_ignore: false,
+                git_global: false,
+                ..Default::default()
+            },
+            workspace,
+            callbacks,
+        )
+    }
+
+    fn with_options(
+        options: file_watch::Options,
+        workspace: &workspace::ResolvedWorkspace,
+        callbacks: EditorCallbackSender,
+    ) -> Self {
         let (native, receiver) =
-            file_watch::Watcher::new(&options(config, root), root, workspace.is_workspace());
+            file_watch::Watcher::new(&options, workspace.root(), workspace.is_workspace());
         let mut watcher = Self {
             native,
             demands: HashMap::new(),
@@ -91,6 +119,23 @@ impl Watcher {
         };
         watcher.start_delivery();
         watcher
+    }
+
+    pub(crate) fn files_only(&self) -> bool {
+        self.native.files_only()
+    }
+
+    pub(crate) fn set_open_files(&mut self, files: Vec<PathBuf>) {
+        self.native.set_paths(Demand {
+            files,
+            ..Demand::default()
+        });
+        self.start_delivery();
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.native.shutdown();
+        self.delivery.cancel();
     }
 
     fn start_delivery(&mut self) {
@@ -126,6 +171,10 @@ impl Watcher {
     }
 
     pub fn reload(&mut self, config: &WatchConfig, workspace: &workspace::ResolvedWorkspace) {
+        // A fixed embedding has no workspace roots or project settings to reload.
+        if self.files_only() {
+            return;
+        }
         let root = workspace.root();
         self.native
             .reload(&options(config, root), root, workspace.is_workspace());
@@ -139,6 +188,9 @@ impl Watcher {
         self.native.refresh_filter();
     }
     fn project_demands(&mut self) {
+        if self.files_only() {
+            return;
+        }
         let mut union = Demand::default();
         for demand in self.demands.values() {
             union.roots.extend(demand.roots.iter().cloned());

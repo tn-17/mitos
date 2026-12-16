@@ -55,6 +55,17 @@ impl AutoReloadHandler {
     }
 }
 
+impl Editor {
+    /// Stop native delivery and invalidate queued fallback polls before draining jobs.
+    pub fn stop_file_watching(&mut self) {
+        self.file_watcher.shutdown();
+        let handler = &mut self.handlers.auto_reload;
+        send_blocking(&handler.events, PollEvent::Stop);
+        // PollHandler and queued callbacks hold weak references to the old binding.
+        Arc::make_mut(&mut handler.callbacks);
+    }
+}
+
 /// Review projections need the same fallback even with buffer auto-reload disabled.
 pub(crate) fn configure(editor: &Editor) {
     editor.handlers.auto_reload.configure(
@@ -217,7 +228,7 @@ pub fn check_unwatched(editor: &mut Editor) {
                     .file_event_handler
                     .file_changed(path.to_path_buf(), lsp_client::lsp::FileChangeType::CHANGED);
             }
-            handle_document_change(editor, id);
+            handle_document_change(editor, id, false);
         }
     }
     super::change_review::poll(editor);
@@ -226,7 +237,7 @@ pub fn check_unwatched(editor: &mut Editor) {
     }
 }
 
-fn handle_document_change(editor: &mut Editor, doc_id: DocumentId) {
+fn handle_document_change(editor: &mut Editor, doc_id: DocumentId, warn_if_deleted: bool) {
     if editor
         .document(doc_id)
         .and_then(|doc| doc.path())
@@ -240,9 +251,18 @@ fn handle_document_change(editor: &mut Editor, doc_id: DocumentId) {
     let Some(path) = doc.path().map(ToOwned::to_owned) else {
         return;
     };
-    let Ok(mtime) = path.metadata().and_then(|meta| meta.modified()) else {
-        // Keep the buffer when its file is deleted; a later recreation can reload it.
-        return;
+    let mtime = match path.metadata().and_then(|meta| meta.modified()) {
+        Ok(mtime) => mtime,
+        Err(err) => {
+            // Keep the buffer when deleted; a later recreation can reload it.
+            if warn_if_deleted && err.kind() == std::io::ErrorKind::NotFound && doc.is_modified() {
+                let display = doc.display_name().to_string();
+                editor.set_warning(|| {
+                    format!("{display} was deleted externally; unsaved changes kept")
+                });
+            }
+            return;
+        }
     };
     if mtime == doc.last_saved_time() || doc.auto_reload_seen_mtime() == Some(mtime) {
         return;
@@ -316,21 +336,29 @@ pub(crate) fn handle_file_events(editor: &mut Editor, events: &Events) {
         vcs_changed |= watch_vcs && editor.file_watcher.is_vcs_path(path);
     }
     if auto_reload {
+        let files_only = editor.file_watcher.files_only();
         let changed: std::collections::HashSet<_> = events
             .iter()
-            .filter(|event| matches!(event.ty, EventType::Modified | EventType::Create))
+            .filter(|event| {
+                matches!(event.ty, EventType::Modified | EventType::Create)
+                    || (files_only && event.ty == EventType::Delete)
+            })
             .map(|event| event.path.as_std_path())
             .collect();
-        let ids: Vec<_> = editor
+        let mut ids: Vec<_> = editor
             .documents()
             .filter(|doc| {
                 doc.path()
                     .is_some_and(|path| changed.contains(canonicalize_existing(path).as_path()))
             })
-            .map(|doc| doc.id())
+            .map(|doc| (doc.id(), files_only && doc.is_modified()))
             .collect();
-        for id in ids {
-            handle_document_change(editor, id);
+        // A clean reload in the same batch must not overwrite a conflict warning.
+        if files_only {
+            ids.sort_unstable_by_key(|&(_, modified)| modified);
+        }
+        for (id, _) in ids {
+            handle_document_change(editor, id, files_only);
         }
     }
     if vcs_changed {

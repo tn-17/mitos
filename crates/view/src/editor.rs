@@ -236,7 +236,15 @@ impl Editor {
 
         // Initialize file watcher and diff providers
         let workspace = workspace::ResolvedWorkspace::current();
-        let file_watcher = Watcher::new(&conf.files.watch, &workspace, handlers.callbacks.clone());
+        let file_watcher = if handlers.watch_open_documents_only {
+            Watcher::for_documents(
+                conf.files.watch.enable,
+                &workspace,
+                handlers.callbacks.clone(),
+            )
+        } else {
+            Watcher::new(&conf.files.watch, &workspace, handlers.callbacks.clone())
+        };
         let diff_providers = DiffProviderRegistry::with_workspace_trust(workspace_trust.clone());
 
         // The frontend refines this area with its remaining application chrome.
@@ -855,6 +863,17 @@ impl Editor {
     /// Include the workspace and repositories for every open document, including linked worktrees.
     pub fn refresh_vcs_watches(&mut self) {
         use crate::file_watcher::Demand;
+        if self.file_watcher.files_only() {
+            if self.config().files.watch.enable {
+                self.file_watcher.set_open_files(
+                    self.documents
+                        .values()
+                        .filter_map(|doc| doc.path().map(ToOwned::to_owned))
+                        .collect(),
+                );
+            }
+            return;
+        }
         let watch_vcs = self.config().files.watch.watch_vcs;
         let mut repositories = Vec::new();
         if watch_vcs {
