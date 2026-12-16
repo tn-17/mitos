@@ -258,6 +258,14 @@ impl Editor {
         )
     }
 
+    /// Create a scratch document with `text` as its unmodified undo baseline.
+    /// Detect indentation and line endings without changing the supplied text.
+    pub fn new_file_from_rope(&mut self, text: editor_core::Rope, action: Action) -> DocumentId {
+        let mut doc = Document::from(text, None, self.config.clone(), self.syn_loader.load_full());
+        doc.detect_indent_and_line_ending();
+        self.new_file_from_document(action, doc)
+    }
+
     /// Create the initial scratch document shown when Mitos starts without a file.
     pub fn new_file_welcome(&mut self) -> DocumentId {
         self.new_file_from_document(

@@ -94,6 +94,17 @@ pub struct Prompt {
     language: Option<(&'static str, Arc<ArcSwap<syntax::Loader>>)>,
 }
 
+/// Prompt content before scrolling or clipping to a display area.
+#[derive(Debug)]
+pub struct PromptSnapshot<'a> {
+    /// Display label, including the active search syntax when applicable.
+    pub label: Cow<'a, str>,
+    /// Editable input, excluding the label and history suggestions.
+    pub text: &'a str,
+    /// UTF-8 byte offset within `text`.
+    pub cursor: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PromptEvent {
     /// The prompt input has been updated.
@@ -309,6 +320,15 @@ impl Prompt {
 
     pub fn line(&self) -> &String {
         &self.line
+    }
+
+    /// Read the current prompt without requiring a render pass.
+    pub fn snapshot(&self) -> PromptSnapshot<'_> {
+        PromptSnapshot {
+            label: self.label(),
+            text: self.line(),
+            cursor: self.position(),
+        }
     }
 
     pub(crate) fn set_prompt(&mut self, prompt: impl Into<Cow<'static, str>>) {
