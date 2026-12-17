@@ -34,6 +34,17 @@ impl Editor {
             .map(|client| &**client)
     }
 
+    pub(super) fn retire_language_servers(&mut self) {
+        let ids: Vec<_> = self.language_servers().map(|client| client.id()).collect();
+        for id in ids {
+            self.cleanup_language_server(id);
+        }
+        for doc in self.documents_mut() {
+            doc.language_servers.clear();
+        }
+        self.language_servers.retire();
+    }
+
     /// Refreshes the language server for a given document
     pub fn refresh_language_servers(&mut self, doc_id: DocumentId) {
         self.launch_language_servers(doc_id);
@@ -60,11 +71,7 @@ impl Editor {
         // A host grant covers actual files, not a guessed ancestor. A symlink
         // can point outside even when the document's workspace looks trusted.
         let trusted = if self.workspace_trust.language_session_root().is_some() {
-            path.is_some_and(|path| {
-                self.workspace_trust
-                    .query(path, TrustQuery::Lsp)
-                    .is_trusted()
-            })
+            path.is_some_and(|path| self.workspace_trust.allows_language_path(path))
         } else {
             self.workspace_trust
                 .query(doc.workspace_root(), TrustQuery::Lsp)
@@ -204,11 +211,10 @@ impl Editor {
             .clone()
             .context("LSP not defined for the current document")?;
         if self.workspace_trust.language_session_root().is_some()
-            && !doc.path().is_some_and(|path| {
-                self.workspace_trust
-                    .query(path, TrustQuery::Lsp)
-                    .is_trusted()
-            })
+            && (!editor_config.lsp.enable
+                || !doc
+                    .path()
+                    .is_some_and(|path| self.workspace_trust.allows_language_path(path)))
         {
             bail!("Cannot restart language servers outside the language workspace");
         }

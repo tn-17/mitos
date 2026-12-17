@@ -60,6 +60,29 @@ fn settings_from_sources(
     editor.try_into().map_err(ConfigLoadError::BadConfig)
 }
 
+impl ConfigRaw {
+    pub(crate) fn host_layer(source: &str) -> Result<Self, ConfigLoadError> {
+        parse_source(source)
+    }
+
+    /// Only the user layer can establish policy, before we open a project file.
+    pub(crate) fn trust_policy(
+        &self,
+    ) -> Result<editor_config::WorkspaceTrustConfig, ConfigLoadError> {
+        match self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.get("workspace-trust"))
+        {
+            Some(policy) => policy
+                .clone()
+                .try_into()
+                .map_err(ConfigLoadError::BadConfig),
+            None => Ok(Default::default()),
+        }
+    }
+}
+
 impl Config {
     pub fn editor_settings(&self) -> EditorSettings {
         EditorSettings {
@@ -94,7 +117,7 @@ impl Config {
         global: Result<ConfigRaw, ConfigLoadError>,
         local: Result<ConfigRaw, ConfigLoadError>,
     ) -> Result<Config, ConfigLoadError> {
-        let (mut global, local) = match (global, local) {
+        let (global, local) = match (global, local) {
             (Ok(global), Ok(local)) => (global, local),
             // A malformed layer wins over an unavailable layer; local errors win ties.
             (_, Err(ConfigLoadError::BadConfig(err)))
@@ -104,23 +127,55 @@ impl Config {
             (Ok(config), Err(_)) | (Err(_), Ok(config)) => (config, ConfigRaw::default()),
             (Err(err), Err(_)) => return Err(err),
         };
+        Self::compose(global, local, None)
+    }
+
+    /// Hosts validate commands after resolving their own bindings. The final
+    /// layer contributes only keys and named commands, never editor settings.
+    pub(crate) fn host_config(
+        global: ConfigRaw,
+        mut local: ConfigRaw,
+        keymap: Option<&str>,
+    ) -> Result<Self, ConfigLoadError> {
+        if let Some(editor) = local.editor.as_mut().and_then(toml::Value::as_table_mut) {
+            editor.remove("workspace-trust");
+        }
+        let overlay = keymap.map(parse_source).transpose()?.unwrap_or_default();
+        Self::compose(global, local, Some(overlay))
+    }
+
+    fn compose(
+        mut global: ConfigRaw,
+        local: ConfigRaw,
+        overlay: Option<ConfigRaw>,
+    ) -> Result<Self, ConfigLoadError> {
         let mut settings =
             settings_from_sources(global.editor, global.terminal, local.editor, local.terminal)?;
-        if let Some(local_commands) = local.commands {
+        let host = overlay.is_some();
+        let overlay = overlay.unwrap_or_default();
+        for commands in local.commands.into_iter().chain(overlay.commands) {
             if let Some(global_commands) = &mut global.commands {
-                global_commands.merge(local_commands);
+                global_commands.merge(commands);
             } else {
-                global.commands = Some(local_commands);
+                global.commands = Some(commands);
             }
         }
         if let Some(commands) = global.commands {
             settings.editor.commands = commands.into_custom_commands();
         }
-        for keys in global.keys.iter().chain(local.keys.iter()) {
-            keys.validate_commands(&settings.editor.commands)
-                .map_err(ConfigLoadError::BadConfig)?;
+        if !host {
+            for keys in global.keys.iter().chain(local.keys.iter()) {
+                keys.validate_commands(&settings.editor.commands)
+                    .map_err(ConfigLoadError::BadConfig)?;
+            }
         }
-        let (keys, component_keys) = resolve_keymaps(global.keys.into_iter().chain(local.keys));
+        let (keys, component_keys) = resolve_keymaps(
+            global
+                .keys
+                .into_iter()
+                .chain(local.keys)
+                .chain(overlay.keys),
+        );
         Ok(Config {
             theme: local.theme.or(global.theme),
             keys,

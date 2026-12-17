@@ -65,6 +65,10 @@ pub enum TrustDecision {
 pub(crate) fn register_hooks(events: &event::EventHub) {
     register_hook!(events => move |event: &mut DocumentDidOpen<'_>| {
         let editor = &mut event.editor;
+        if editor.workspace_trust.language_session_root().is_some() {
+            // Embedded hosts own trust UI, including stale grants and dismissals.
+            return Ok(());
+        }
         let doc = doc!(editor, &event.doc);
         let workspace = doc.workspace_root().to_path_buf();
         let servers_to_load = doc.servers_to_load();
@@ -151,6 +155,10 @@ pub fn apply_decision(
     workspace: &Path,
     decision: TrustDecision,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        editor.workspace_trust.language_session_root().is_none(),
+        "The host owns workspace trust decisions"
+    );
     record_decision(editor, workspace, decision)?;
     editor.config_requests().send(ConfigEvent::Refresh)?;
     Ok(())

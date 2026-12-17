@@ -12,11 +12,41 @@ use std::{
 use workspace::trust::TrustQuery;
 
 #[derive(Default)]
-pub(crate) struct SnippetStore {
+pub struct SnippetStore {
     resources: loader::snippets::Resources,
     catalog: Arc<Catalog>,
     projects: HashMap<PathBuf, Arc<Catalog>>,
     loaded: bool,
+}
+
+impl SnippetStore {
+    /// Validate the complete embedded catalog before the host publishes a profile.
+    /// Restricted fallback profiles deliberately have no user configuration path.
+    pub fn for_session(
+        resources: &loader::snippets::Resources,
+        trust: &workspace::WorkspaceTrust,
+    ) -> Result<Self> {
+        let root = trust
+            .language_session_root()
+            .context("Missing language session root")?;
+        let mut projects = HashMap::new();
+        let catalog = if resources.user_file.as_os_str().is_empty() {
+            Catalog::default()
+        } else {
+            let catalog = loader::snippets::load(&resources.user_file)?;
+            if trust.query(root, TrustQuery::LocalConfig).is_trusted() {
+                let local = loader::snippets::load(&loader::snippets::workspace_file(root))?;
+                projects.insert(root.to_owned(), Arc::new(catalog.with_overrides(&local)));
+            }
+            catalog
+        };
+        Ok(Self {
+            resources: resources.clone(),
+            catalog: Arc::new(catalog),
+            projects,
+            loaded: true,
+        })
+    }
 }
 
 /// Configuration layer whose snippet files should be edited.
@@ -55,6 +85,11 @@ pub(crate) fn language_scope(doc: &Document, view: ViewId) -> &str {
 }
 
 impl Editor {
+    pub fn set_snippet_store(&mut self, store: SnippetStore) {
+        super::completion::invalidate(self);
+        self.snippets = store;
+    }
+
     /// Install validated global definitions and cancel results from the old catalog.
     pub fn set_snippet_catalog(&mut self, catalog: Catalog) {
         super::completion::invalidate(self);
@@ -84,6 +119,10 @@ impl Editor {
                 loader::snippets::workspace_file(doc!(self).workspace_root())
             }
         };
+        ensure!(
+            !base.as_os_str().is_empty(),
+            "User snippet files are disabled"
+        );
         let path = loader::snippets::edit_file(&base, file)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -100,6 +139,13 @@ impl Editor {
     /// Reload global and open trusted workspace definitions as one atomic change.
     /// Failed loads preserve the last valid catalogs; trust is checked separately on use.
     pub fn reload_snippets(&mut self) -> Result<()> {
+        if self.workspace_trust.language_session_root().is_some() {
+            self.set_snippet_store(SnippetStore::for_session(
+                &self.snippets.resources,
+                &self.workspace_trust,
+            )?);
+            return Ok(());
+        }
         let catalog = Arc::new(loader::snippets::load(&self.snippets.resources.user_file)?);
         let roots: HashSet<_> = self
             .documents
@@ -136,6 +182,22 @@ impl Editor {
         let Some(doc) = self.document(document) else {
             return self.snippets.catalog.clone();
         };
+        if let Some(root) = self.workspace_trust.language_session_root() {
+            // Do not discover new sources outside a validated snapshot, including
+            // when a symlink, scratch buffer or nested workspace resolves elsewhere.
+            if doc
+                .path()
+                .is_some_and(|path| self.workspace_trust.allows_language_path(path))
+                && self
+                    .workspace_trust
+                    .query(root, TrustQuery::LocalConfig)
+                    .is_trusted()
+                && let Some(catalog) = self.snippets.projects.get(root)
+            {
+                return catalog.clone();
+            }
+            return self.snippets.catalog.clone();
+        }
         let root = doc.workspace_root().to_path_buf();
         if !self
             .workspace_trust

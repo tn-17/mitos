@@ -6,12 +6,14 @@ use editor_core::Selection;
 
 impl Document {
     /// Cancel language-dependent work before installing a new language configuration.
-    pub(super) fn invalidate_language_features(&mut self) {
+    pub(super) fn invalidate_language_features(&mut self, preserve_folds: bool) {
         for state in self.view_states.values_mut() {
             state.expansion_history.clear();
             state.structural_request.cancel();
             state.structural_repeat = None;
-            state.folds = Default::default();
+            if !preserve_folds {
+                state.folds = Default::default();
+            }
         }
         self.cancel_view_position_requests();
         self.rename.cancel();

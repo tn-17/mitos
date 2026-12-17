@@ -77,6 +77,62 @@ impl Editor {
         theme_result
     }
 
+    /// Rebind a host-scoped editor to a validated snapshot. Keep clients through
+    /// unrelated settings changes; retire old IDs before starting replacements.
+    pub fn reconfigure_language_session(
+        &mut self,
+        old: &Config,
+        trust: workspace::WorkspaceTrust,
+        loader: syntax::Loader,
+        theme: Theme,
+    ) -> anyhow::Result<()> {
+        let root = trust
+            .language_session_root()
+            .ok_or_else(|| anyhow::anyhow!("Missing language session root"))?;
+        let next = self.config();
+        let restart = !next.lsp.enable
+            || !trust
+                .query(root, workspace::trust::TrustQuery::Lsp)
+                .is_trusted()
+            || old.lsp.completion.snippets != next.lsp.completion.snippets
+            || self.syn_loader.load().language_server_configs() != loader.language_server_configs()
+            || self.documents().any(|doc| {
+                if !doc.has_attached_language_servers() {
+                    return false;
+                }
+                if !doc
+                    .path()
+                    .is_some_and(|path| trust.allows_language_path(path))
+                {
+                    return true;
+                }
+                let Some(current) = doc.language_config() else {
+                    return true;
+                };
+                doc.detect_language_config(&loader).is_none_or(|next| {
+                    current.language_id != next.language_id
+                        || current.language_server_language_id != next.language_server_language_id
+                        || current.language_servers != next.language_servers
+                })
+            });
+        if restart {
+            self.retire_language_servers();
+        }
+        if let Some((controller, handle)) = &mut self.session_formatters {
+            *handle = controller.restart();
+        }
+        self.workspace = workspace::ResolvedWorkspace::at_root(root);
+        self.diff_providers = vcs::DiffProviderRegistry::with_workspace_trust(trust.clone());
+        self.workspace_trust = trust;
+        self.apply_language_config(loader, theme)?;
+        let ids: Vec<_> = self.documents.keys().copied().collect();
+        for id in ids {
+            self.refresh_language_servers(id);
+            self.refresh_spelling(id);
+        }
+        Ok(())
+    }
+
     /// Call if the config has changed to let the editor update all
     /// relevant members.
     pub fn refresh_config(&mut self, old_config: &Config) {

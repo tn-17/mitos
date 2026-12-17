@@ -143,8 +143,14 @@ pub type RootMarkers = GlobSet;
 #[derive(Default, Debug)]
 pub struct GlobSet {
     inner: globset::GlobSet,
-    /// Glob patterns as-is before building. This is only used for `Serialize`.
+    /// Original patterns for serialization and configuration comparisons.
     patterns: Vec<String>,
+}
+
+impl PartialEq for GlobSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.patterns == other.patterns
+    }
 }
 
 impl GlobSet {
@@ -404,7 +410,7 @@ enum LanguageServerEntry {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct LanguageServerFeatures {
     pub name: String,
     pub only: HashSet<LanguageServerFeature>,
@@ -520,7 +526,7 @@ where
 }
 
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 #[cfg_attr(feature = "json-schema", schemars(transform = allow_partial_table))]
 pub struct LanguageServerConfiguration {

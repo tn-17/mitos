@@ -15,6 +15,16 @@ pub struct DebuggerLaunch {
 }
 
 impl Editor {
+    pub(super) fn may_debug(&self, doc: &crate::Document) -> bool {
+        self.workspace_trust
+            .query(doc.workspace_root(), workspace::trust::TrustQuery::Dap)
+            .is_trusted()
+            && (self.workspace_trust.language_session_root().is_none()
+                || doc
+                    .path()
+                    .is_some_and(|path| self.workspace_trust.allows_language_path(path)))
+    }
+
     /// Validate the document's launch configuration before creating an adapter.
     /// The document may be hidden; focus changes do not retarget the launch.
     pub fn start_debugger(
@@ -25,11 +35,7 @@ impl Editor {
         params: Option<&[String]>,
     ) -> Result<DebugAdapterId> {
         let doc = self.document(document).context("Document is closed")?;
-        if !self
-            .workspace_trust
-            .query(doc.workspace_root(), workspace::trust::TrustQuery::Dap)
-            .is_trusted()
-        {
+        if !self.may_debug(doc) {
             bail!("Workspace is not trusted. Run `:workspace-trust` to enable the debug adapter.");
         }
         let config = doc

@@ -68,14 +68,18 @@ impl EditorView {
         }
     }
 
-    pub(crate) fn focus_sidebar(&mut self, editor: &mut Editor) {
-        editor.cancel_completions();
-        self.clear_completion(editor);
+    pub(crate) fn reset_pending(&mut self, editor: &mut Editor) {
         self.keymaps.reset();
         self.pending_auto_info_since = None;
         self.on_next_key = None;
         self.pseudo_pending.clear();
         editor.autoinfo = None;
+    }
+
+    pub(crate) fn focus_sidebar(&mut self, editor: &mut Editor) {
+        editor.cancel_completions();
+        self.clear_completion(editor);
+        self.reset_pending(editor);
         if let Some(sidebar) = &mut self.sidebar {
             sidebar.focus();
         } else {
@@ -228,11 +232,7 @@ impl EditorView {
         let mut cx = commands::Context::from_ui(context);
         cx.editor.reset_idle_timer();
         cx.editor.status_msg = None;
-        self.keymaps.reset();
-        self.pending_auto_info_since = None;
-        self.pseudo_pending.clear();
-        self.on_next_key = None;
-        cx.editor.autoinfo = None;
+        self.reset_pending(cx.editor);
         cx.count = count.or(cx.interaction.count.take());
         cx.register = register.or(cx.interaction.selected_register.take());
         self.discard_stale_completion(cx.editor);
@@ -761,10 +761,7 @@ impl Component for EditorView {
                         || cx.interaction.count.is_some()
                         || cx.interaction.selected_register.is_some()
                     {
-                        self.keymaps.reset();
-                        self.pseudo_pending.clear();
-                        self.pending_auto_info_since = None;
-                        cx.editor.autoinfo = None;
+                        self.reset_pending(cx.editor);
                         cx.interaction.count = None;
                         cx.interaction.selected_register = None;
                         return EventResult::Consumed(None);

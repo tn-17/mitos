@@ -1,6 +1,8 @@
 //! Editor and presentation services for a host that owns input, drawing and the runtime.
 
 mod layers;
+mod profile;
+pub use profile::Profile;
 
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -11,6 +13,7 @@ use ui_core::input::Event;
 use view::{
     callbacks::CallbackOutcome,
     editor::{ConfigRequests, EditorEvent},
+    features::snippets::SnippetStore,
     graphics::Rect,
     handlers::Handlers,
     Editor,
@@ -45,6 +48,60 @@ pub enum PendingEvent {
 }
 
 impl Headless {
+    /// Construct an editor from a host-approved snapshot. No process-wide workspace
+    /// or configuration changes are needed, even for independent concurrent editors.
+    pub fn configured(profile: Profile, area: Rect) -> anyhow::Result<Self> {
+        let snippets = Self::stage(&profile)?;
+        let mut app = Self::assemble(
+            profile.config,
+            area,
+            profile.languages,
+            profile.themes,
+            profile.trust,
+        );
+        app.editor.set_theme(profile.theme)?;
+        app.editor.set_snippet_store(snippets);
+        Ok(app)
+    }
+
+    fn stage(profile: &Profile) -> anyhow::Result<SnippetStore> {
+        anyhow::ensure!(
+            profile.trust.language_session_root() == Some(profile.root.as_path()),
+            "Profile trust does not cover the selected root"
+        );
+        Editor::validate_theme(&profile.theme)?;
+        SnippetStore::for_session(&profile.snippets, &profile.trust)
+    }
+
+    /// Publish a complete snapshot without replacing the editor, its documents,
+    /// input state, or callback destinations. Validate all resources before swap.
+    pub fn reconfigure(&mut self, profile: Profile) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.editor.workspace_trust.language_session_root() == Some(profile.root.as_path()),
+            "Cannot change the root of a running editor"
+        );
+        let snippets = Self::stage(&profile)?;
+        self.jobs.command_expansion.cancel();
+        self.interaction.count = None;
+        self.interaction.selected_register = None;
+        if let Some(view) = self.compositor.find::<EditorView>() {
+            view.reset_pending(&mut self.editor);
+            self.editor.cancel_completions();
+            view.clear_completion(&mut self.editor);
+        }
+        let old = self.config.swap(Arc::new(profile.config));
+        self.editor.theme_loader = profile.themes;
+        self.editor.set_snippet_store(snippets);
+        self.editor.reconfigure_language_session(
+            &old.editor,
+            profile.trust,
+            profile.languages,
+            profile.theme,
+        )?;
+        self.editor.refresh_config(&old.editor);
+        Ok(())
+    }
+
     /// Construct independent services without opening a document or consulting user settings.
     pub fn new(config: Config, area: Rect) -> Self {
         Self::with_file_watching(config, area, false)
@@ -100,6 +157,26 @@ impl Headless {
         config.editor.files.reload.poll.enable = enabled;
         config.editor.files.reload.prompt_if_modified = false;
         config.editor.files.editor_config = false;
+        let mut app = Self::assemble(
+            config,
+            area,
+            languages,
+            Arc::new(theme::Loader::new(
+                loader::theme::Resources::new(Vec::new()),
+            )),
+            trust,
+        );
+        app.editor.set_snippet_catalog(Default::default());
+        app
+    }
+
+    fn assemble(
+        config: Config,
+        area: Rect,
+        languages: language::Loader,
+        themes: Arc<theme::Loader>,
+        trust: WorkspaceTrust,
+    ) -> Self {
         let config = Arc::new(ArcSwap::from_pointee(config));
         let mut jobs = Jobs::new();
         // Interactive expansion must fail immediately, not wait for a terminal owner.
@@ -108,15 +185,20 @@ impl Headless {
         handlers.watch_open_documents_only = true;
         // Commands cannot publish settings until a host opts into handling them.
         let (updates, _) = mpsc::unbounded_channel();
-        handlers.config_requests = Some(ConfigRequests::new(|_| {
-            anyhow::bail!("Embedded editor configuration is fixed")
+        let redraw = handlers.redraw().clone();
+        handlers.config_requests = Some(ConfigRequests::new(move |event| match event {
+            view::editor::ConfigEvent::ThemeChanged => {
+                redraw.request();
+                Ok(())
+            }
+            view::editor::ConfigEvent::Refresh => {
+                anyhow::bail!("The host owns configuration reload")
+            }
         }));
         handlers::register_hooks(handlers.events());
         let editor = Editor::new(
             area,
-            Arc::new(theme::Loader::new(
-                loader::theme::Resources::new(Vec::new()),
-            )),
+            themes,
             Arc::new(ArcSwap::from_pointee(languages)),
             Arc::new(Map::new(config.clone(), |c: &Config| &c.editor)),
             handlers,
@@ -453,6 +535,174 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("outside the language workspace"));
         assert!(app.editor.language_servers().next().is_none());
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    fn profile(root: &Path, lsp: bool) -> anyhow::Result<Profile> {
+        let themes = Arc::new(theme::Loader::new(
+            loader::theme::Resources::new(Vec::new()),
+        ));
+        let mut config = Config::default();
+        config.editor.lsp.enable = true;
+        let trust = WorkspaceTrust::embedded(root, root.join("trust"), Default::default(), lsp)?;
+        Ok(Profile {
+            config,
+            root: root.to_owned(),
+            languages: language::Loader::default(),
+            theme: themes.default_theme(),
+            themes,
+            snippets: loader::snippets::Resources {
+                user_file: root.join("snippets.toml"),
+            },
+            status: trust.status(root),
+            trust,
+            prompt: false,
+            paths: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn reconfiguration_discards_key_prefixes_and_next_key_actions() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let mut app = Headless::configured(profile(&root, false)?, Rect::new(0, 0, 80, 24))?;
+        app.editor
+            .new_file_from_rope(Rope::from("abc\n"), Action::VerticalSplit);
+        for prefix in [crate::key!('g'), crate::key!('"')] {
+            app.dispatch(&Event::Key(crate::key!('2')));
+            app.dispatch(&Event::Key(prefix));
+            app.reconfigure(profile(&root, false)?)?;
+            app.dispatch(&Event::Key(crate::key!('i')));
+            assert_eq!(app.editor.mode(), view::document::Mode::Insert);
+            assert!(app.interaction.selected_register.is_none());
+            app.dispatch(&Event::Key(crate::key!(Esc)));
+        }
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_snippets_do_not_replace_live_settings_or_dirty_views() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let snippets = root.join("snippets.toml");
+        std::fs::write(
+            &snippets,
+            "[[snippet]]\nname='one'\nprefix='abc'\nbody='first'",
+        )?;
+        let mut app = Headless::configured(profile(&root, false)?, Rect::new(0, 0, 80, 24))?;
+        let id = app
+            .editor
+            .new_file_from_rope(Rope::from("base\n"), Action::VerticalSplit);
+        app.execute(&MappableCommand::insert_mode, None, None);
+        app.dispatch(&Event::Key(crate::key!('x')));
+        app.execute(&MappableCommand::normal_mode, None, None);
+        let view = app.editor.tree.focus();
+        let selection = app.editor.document(id).unwrap().selection(view).clone();
+        app.editor
+            .set_theme(app.editor.theme_loader.base16_default())?;
+        let before = app.editor.theme.name().to_owned();
+        let candidate = app.editor.snippet_candidates().pop().unwrap();
+        std::fs::write(&snippets, "[[snippet]]\nname='broken'")?;
+        assert!(app.reconfigure(profile(&root, false)?).is_err());
+        assert_eq!(app.editor.theme.name(), before);
+        assert_eq!(app.editor.snippet_candidates()[0].snippet.body, "first");
+        std::fs::write(
+            &snippets,
+            "[[snippet]]\nname='two'\nprefix='abc'\nbody='second'",
+        )?;
+        app.reconfigure(profile(&root, false)?)?;
+        assert_ne!(app.editor.theme.name(), before);
+        assert_eq!(app.editor.tree.focus(), view);
+        let doc = app.editor.document(id).unwrap();
+        assert_eq!(doc.selection(view), &selection);
+        assert_eq!(doc.text(), "xbase\n");
+        assert!(doc.is_modified());
+        assert!(app.editor.insert_user_snippet(&candidate).is_err());
+        assert_eq!(app.editor.snippet_candidates()[0].snippet.body, "second");
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revocation_detaches_starting_servers_and_rejects_late_callbacks() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?.join("project");
+        std::fs::create_dir(&root)?;
+        let path = root.join("inside.example");
+        let outside = root.with_file_name("outside.example");
+        std::fs::write(&path, "sample")?;
+        std::fs::write(&outside, "sample")?;
+        let snapshot = |authorized| -> anyhow::Result<Profile> {
+            let mut p = profile(&root, authorized)?;
+            let language = language::loader::parse_lang_config(toml::from_str(
+                r#"
+                [language-server.test]
+                command = "/bin/false"
+                [[language]]
+                name = "example"
+                scope = "source.example"
+                file-types = ["example"]
+                language-servers = ["test"]
+                formatter = { command = "/bin/cat" }
+            "#,
+            )?)?;
+            p.languages =
+                language::Loader::new(language, loader::syntax::Resources::new(Vec::new()))?;
+            Ok(p)
+        };
+        let mut app = Headless::configured(snapshot(true)?, Rect::new(0, 0, 80, 24))?;
+        let id = app.editor.open(&path, Action::VerticalSplit)?;
+        let other = app.editor.open(&outside, Action::VerticalSplit)?;
+        let first = app.editor.language_servers().next().unwrap().id();
+        let pending_format = app
+            .editor
+            .document(id)
+            .unwrap()
+            .format(&app.editor)
+            .unwrap();
+        assert!(app
+            .editor
+            .document(other)
+            .unwrap()
+            .format(&app.editor)
+            .is_none());
+        assert!(!app
+            .editor
+            .document(other)
+            .unwrap()
+            .has_attached_language_servers());
+
+        app.reconfigure(snapshot(false)?)?;
+        assert!(matches!(
+            pending_format.await,
+            Err(view::document::FormatterError::SessionChanged)
+        ));
+        app.editor.handle_language_server_initialized(first);
+        app.editor.refresh_language_servers(id);
+        assert!(app.editor.language_servers().next().is_none());
+        assert!(!app
+            .editor
+            .document(id)
+            .unwrap()
+            .has_attached_language_servers());
+        assert!(app
+            .editor
+            .document(id)
+            .unwrap()
+            .format(&app.editor)
+            .is_none());
+        assert!(app.editor.restart_language_servers(id, &["test"]).is_err());
+
+        app.reconfigure(snapshot(true)?)?;
+        let second = app.editor.language_servers().next().unwrap().id();
+        assert_ne!(first, second);
+        app.editor.handle_language_server_exit(first);
+        assert!(app.editor.language_server_by_id(second).is_some());
+        app.reconfigure(snapshot(false)?)?;
         assert!(app.close().await.is_empty());
         Ok(())
     }

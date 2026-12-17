@@ -150,6 +150,8 @@ pub struct Editor {
 
     pub file_watcher: Watcher,
     pub workspace_trust: WorkspaceTrust,
+    /// A host reload cancels external formatters, including work not yet polled.
+    pub(crate) session_formatters: Option<(event::TaskController, event::TaskHandle)>,
     pub(crate) workspace: workspace::ResolvedWorkspace,
 }
 
@@ -235,7 +237,10 @@ impl Editor {
         };
 
         // Initialize file watcher and diff providers
-        let workspace = workspace::ResolvedWorkspace::current();
+        let workspace = workspace_trust.language_session_root().map_or_else(
+            workspace::ResolvedWorkspace::current,
+            workspace::ResolvedWorkspace::at_root,
+        );
         let file_watcher = if handlers.watch_open_documents_only {
             Watcher::for_documents(
                 conf.files.watch.enable,
@@ -293,6 +298,11 @@ impl Editor {
             handlers,
             file_watcher,
             dir_stack: VecDeque::with_capacity(DIR_STACK_CAP),
+            session_formatters: workspace_trust.language_session_root().map(|_| {
+                let mut controller = event::TaskController::new();
+                let handle = controller.restart();
+                (controller, handle)
+            }),
             workspace_trust,
             workspace,
         }
@@ -399,11 +409,16 @@ impl Editor {
         self.set_theme_impl(theme, ThemeAction::Set)
     }
 
-    fn set_theme_impl(&mut self, theme: Theme, preview: ThemeAction) -> anyhow::Result<()> {
+    pub fn validate_theme(theme: &Theme) -> anyhow::Result<()> {
         // `ui.selection` is the only scope required to be able to render a theme.
         if theme.find_highlight_exact("ui.selection").is_none() {
             bail!("Invalid theme: `ui.selection` required");
         }
+        Ok(())
+    }
+
+    fn set_theme_impl(&mut self, theme: Theme, preview: ThemeAction) -> anyhow::Result<()> {
+        Self::validate_theme(&theme)?;
 
         let scopes = theme.scopes();
         (*self.syn_loader).load().set_scopes(scopes.to_vec());

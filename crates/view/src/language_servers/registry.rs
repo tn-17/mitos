@@ -234,6 +234,19 @@ impl Registry {
         Some(Ok(client))
     }
 
+    /// Keep the slot map and its generations: an already selected protocol event
+    /// or delayed callback must never find a replacement client under an old ID.
+    pub(crate) fn retire(&mut self) {
+        for (id, entry) in self.inner.drain() {
+            self.file_event_handler.remove_client(id);
+            entry.client.force_shutdown();
+        }
+        self.instances
+            .retain(|_, entry| matches!(entry, ServerInstances::Stopped));
+        self.unavailable.clear();
+        self.alternative_selections.clear();
+    }
+
     pub(crate) fn stop(&mut self, name: &str) {
         if let Some(instances) = self.instances.get_mut(name) {
             let previous = std::mem::replace(instances, ServerInstances::Stopped);

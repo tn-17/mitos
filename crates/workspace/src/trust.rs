@@ -9,6 +9,7 @@
 //! workspace becomes [`TrustStatus::Stale`] and local config is no longer loaded until the user
 //! re-runs `:workspace-trust`. Language servers continue to launch under stale trust because the
 //! binaries are configured globally and were not part of the changed surface.
+//! Embedded hosts instead require current trust or an explicit LSP flag for server launches.
 //!
 //! ## Storage
 //!
@@ -158,11 +159,21 @@ pub struct WorkspaceTrust {
 enum Policy {
     Persistent(PathBuf),
     LanguageSession(Arc<Path>),
+    Embedded(Arc<Embedded>),
+}
+
+struct Embedded {
+    root: PathBuf,
+    store: PathBuf,
+    lsp: bool,
+    restricted: bool,
 }
 
 #[derive(Clone, Copy)]
 struct CacheEntry {
     status: TrustStatus,
+    /// A matching user glob whose tree passed the embedded safety checks.
+    embedded_glob: bool,
     /// Whether a supported workspace-local configuration file or a Jujutsu repository exists in
     /// the workspace at the time of the first uncached query. Snapshotted to keep [`WorkspaceTrust::workspace_restricted`]
     /// off the syscall path on repeat calls (statusline indicator runs per render).
@@ -177,10 +188,7 @@ impl WorkspaceTrust {
     /// A fixed host grant, independent of the user's trust store and config.
     /// Only language servers for paths in this directory may run.
     pub fn language_session(root: &Path) -> io::Result<Self> {
-        let root = root.canonicalize()?;
-        if !root.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
+        let root = canonical_directory(root)?;
         Ok(Self::with_policy(
             Config {
                 level: ImplicitTrustLevel::None,
@@ -188,6 +196,49 @@ impl WorkspaceTrust {
                 ..Config::default()
             },
             Policy::LanguageSession(root.into()),
+        ))
+    }
+
+    /// Scope persistent user decisions to one canonical host-selected workspace.
+    /// Only explicit user globs and grants apply; `lsp` grants LSP alone unless excluded.
+    pub fn embedded(root: &Path, store: PathBuf, config: Config, lsp: bool) -> io::Result<Self> {
+        Self::embedded_policy(root, store, Some(config), lsp)
+    }
+
+    /// Load user settings or recover from broken project settings without reading project
+    /// configuration. Persistent decisions can still be changed for the next profile load.
+    pub fn embedded_restricted(root: &Path, store: PathBuf, lsp: bool) -> io::Result<Self> {
+        Self::embedded_policy(root, store, None, lsp)
+    }
+
+    fn embedded_policy(
+        root: &Path,
+        store: PathBuf,
+        config: Option<Config>,
+        lsp: bool,
+    ) -> io::Result<Self> {
+        let root = canonical_directory(root)?;
+        // The persistent format stores one UTF-8 path on a single line, trimmed on read.
+        if !root
+            .to_str()
+            .is_some_and(|s| s.trim_end() == s && !s.contains(['\r', '\n']))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Workspace path cannot be represented in the trust store",
+            ));
+        }
+        let restricted = config.is_none();
+        let mut config = config.unwrap_or_default();
+        config.level = ImplicitTrustLevel::None;
+        Ok(Self::with_policy(
+            config,
+            Policy::Embedded(Arc::new(Embedded {
+                root,
+                store,
+                lsp,
+                restricted,
+            })),
         ))
     }
 
@@ -199,20 +250,38 @@ impl WorkspaceTrust {
         }
     }
 
-    /// The explicit server workspace, if this host supplied a fixed grant.
+    /// The host's workspace boundary, independent of whether server launch is permitted.
     pub fn language_session_root(&self) -> Option<&Path> {
         match &self.policy {
             Policy::LanguageSession(root) => Some(root),
+            Policy::Embedded(host) => Some(&host.root),
             Policy::Persistent(_) => None,
         }
     }
 
-    fn store(&self) -> io::Result<&Path> {
+    /// Check both the host grant and the canonical document boundary. An unscoped
+    /// editor has no host session and should use its ordinary workspace checks.
+    pub fn allows_language_path(&self, path: &Path) -> bool {
+        match &self.policy {
+            Policy::Embedded(host) => {
+                self.query(&host.root, TrustQuery::Lsp).is_trusted()
+                    && within_session(&host.root, path)
+            }
+            Policy::LanguageSession(root) => within_session(root, path),
+            Policy::Persistent(_) => false,
+        }
+    }
+
+    fn store_for(&self, workspace: &Path) -> io::Result<&Path> {
         match &self.policy {
             Policy::Persistent(store) => Ok(store),
-            Policy::LanguageSession(_) => Err(io::Error::new(
+            Policy::Embedded(host) if workspace.as_os_str() == host.root.as_os_str() => {
+                check_decision_file(&entry_path(&host.store, workspace))?;
+                Ok(&host.store)
+            }
+            _ => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Workspace trust is fixed by the host",
+                "Workspace outside host trust scope",
             )),
         }
     }
@@ -246,9 +315,11 @@ impl WorkspaceTrust {
     ///
     /// Session-only decisions made via [`Self::deny_once`] are discarded as part of the cache
     /// clear; the editor-owned prompt history suppresses re-prompting across the reload.
-    pub fn set_config(&mut self, config: Config) {
-        if self.language_session_root().is_some() {
-            return;
+    pub fn set_config(&mut self, mut config: Config) {
+        match &self.policy {
+            Policy::LanguageSession(_) => return,
+            Policy::Embedded(_) => config.level = ImplicitTrustLevel::None,
+            Policy::Persistent(_) => {}
         }
         let mut current = self.config.write();
         *current = config;
@@ -264,17 +335,32 @@ impl WorkspaceTrust {
 
     /// Cache entry for `workspace`, loaded from disk on first call.
     fn entry(&self, workspace: &Path) -> CacheEntry {
+        if let Policy::Embedded(host) = &self.policy {
+            if workspace.as_os_str() != host.root.as_os_str() {
+                return CacheEntry::untrusted();
+            }
+            let config = self.config.read();
+            let mut cache = self.inner.lock();
+            if let Some(entry) = cache.get(workspace) {
+                return *entry;
+            }
+            let entry = host.load(&config);
+            cache.insert(workspace.to_owned(), entry);
+            return entry;
+        }
         if let Some(entry) = self.inner.lock().get(workspace).copied() {
             return entry;
         }
         let status = match &self.policy {
             Policy::Persistent(store) => load_status(store, workspace),
             Policy::LanguageSession(_) => TrustStatus::Untrusted,
+            Policy::Embedded(_) => unreachable!(),
         };
         let has_local_config = has_local_config(workspace);
         let entry = CacheEntry {
             status,
             has_local_config,
+            embedded_glob: false,
         };
         self.inner.lock().insert(workspace.to_path_buf(), entry);
         entry
@@ -282,7 +368,20 @@ impl WorkspaceTrust {
 
     /// Query trust for `workspace` from the perspective of a specific subsystem.
     pub fn query(&self, workspace: &Path, query: TrustQuery) -> TrustStatus {
-        if let Some(root) = self.language_session_root() {
+        if let Policy::Embedded(host) = &self.policy {
+            if workspace.as_os_str() != host.root.as_os_str() {
+                return TrustStatus::Untrusted;
+            }
+            let entry = self.entry(workspace);
+            return if entry.status == TrustStatus::Excluded {
+                TrustStatus::Excluded
+            } else if entry.embedded_glob || (host.lsp && matches!(query, TrustQuery::Lsp)) {
+                TrustStatus::Trusted
+            } else {
+                entry.status
+            };
+        }
+        if let Policy::LanguageSession(root) = &self.policy {
             return if matches!(query, TrustQuery::Lsp) && within_session(root, workspace) {
                 TrustStatus::Trusted
             } else {
@@ -321,13 +420,18 @@ impl WorkspaceTrust {
     /// `Untrusted` branch's `has_local_config` snapshot is consistent with the status read). Cheap
     /// on the hot render path after the first query.
     pub fn workspace_restricted(&self, workspace: &Path) -> bool {
-        let config = self.config.read();
-        // If the workspace is fully trusted there's no restrictions.
-        if config.level == ImplicitTrustLevel::Insecure || config.trusted_globs.is_match(workspace)
-        {
-            return false;
+        if !matches!(self.policy, Policy::Embedded(_)) {
+            let config = self.config.read();
+            if config.level == ImplicitTrustLevel::Insecure
+                || config.trusted_globs.is_match(workspace)
+            {
+                return false;
+            }
         }
         let entry = self.entry(workspace);
+        if entry.embedded_glob {
+            return false;
+        }
         match entry.status {
             TrustStatus::Stale => true,
             TrustStatus::Trusted | TrustStatus::Excluded => false,
@@ -352,9 +456,35 @@ impl WorkspaceTrust {
 
     /// Persist trust with the current `.mitos/` hash before updating the cache.
     pub fn trust(&self, workspace: &Path) -> io::Result<()> {
-        let store = self.store()?;
-        let hash = compute_workspace_hash(workspace);
-        let has_local_config = has_local_config(workspace);
+        let store = self.store_for(workspace)?;
+        let hash = if matches!(self.policy, Policy::Embedded(_)) {
+            checked_workspace_hash(workspace)?
+        } else {
+            compute_workspace_hash(workspace)
+        };
+        self.persist_grant(store, workspace, hash)
+    }
+
+    /// Approve exactly the configuration fingerprint displayed by a native trust dialog.
+    pub fn trust_if_unchanged(&self, workspace: &Path, expected: Option<&str>) -> io::Result<()> {
+        let store = self.store_for(workspace)?;
+        self.invalidate(workspace);
+        let hash = checked_workspace_hash(workspace)?;
+        if hash.as_deref() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Workspace configuration changed while awaiting approval",
+            ));
+        }
+        self.persist_grant(store, workspace, hash)
+    }
+
+    fn persist_grant(
+        &self,
+        store: &Path,
+        workspace: &Path,
+        hash: Option<String>,
+    ) -> io::Result<()> {
         write_entry(
             store,
             workspace,
@@ -363,13 +493,18 @@ impl WorkspaceTrust {
                 excluded: false,
             },
         )?;
-        self.inner.lock().insert(
-            workspace.to_path_buf(),
-            CacheEntry {
-                status: TrustStatus::Trusted,
-                has_local_config,
-            },
-        );
+        if matches!(self.policy, Policy::Embedded(_)) {
+            self.invalidate(workspace);
+        } else {
+            self.inner.lock().insert(
+                workspace.to_path_buf(),
+                CacheEntry {
+                    status: TrustStatus::Trusted,
+                    has_local_config: has_local_config(workspace),
+                    embedded_glob: false,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -382,7 +517,8 @@ impl WorkspaceTrust {
         workspace: &Path,
         migration: &ConfigMigration<'_>,
     ) -> bool {
-        let Ok(store) = self.store() else {
+        // A native host must approve any changed fingerprint explicitly.
+        let Policy::Persistent(store) = &self.policy else {
             return false;
         };
         let Some(entry) = read_entry(store, workspace).filter(|entry| !entry.excluded) else {
@@ -449,15 +585,14 @@ impl WorkspaceTrust {
 
     /// Revoke any persisted trust grant or exclusion for `workspace`.
     pub fn untrust(&self, workspace: &Path) -> io::Result<()> {
-        remove_entry(self.store()?, workspace)?;
+        remove_entry(self.store_for(workspace)?, workspace)?;
         self.inner.lock().remove(workspace);
         Ok(())
     }
 
     /// Persist an exclusion before updating the cache — never prompts again.
     pub fn exclude(&self, workspace: &Path) -> io::Result<()> {
-        let store = self.store()?;
-        let has_local_config = has_local_config(workspace);
+        let store = self.store_for(workspace)?;
         write_entry(
             store,
             workspace,
@@ -470,7 +605,8 @@ impl WorkspaceTrust {
             workspace.to_path_buf(),
             CacheEntry {
                 status: TrustStatus::Excluded,
-                has_local_config,
+                has_local_config: false,
+                embedded_glob: false,
             },
         );
         Ok(())
@@ -478,15 +614,88 @@ impl WorkspaceTrust {
 
     /// Cache an untrusted decision for the current session.
     pub fn deny_once(&self, workspace: &Path) {
+        // Dismissing a native prompt must not mask a persistent exclusion or stale pin.
+        if matches!(self.policy, Policy::Embedded(_)) {
+            return;
+        }
         let has_local_config = has_local_config(workspace);
         self.inner.lock().insert(
             workspace.to_path_buf(),
             CacheEntry {
                 status: TrustStatus::Untrusted,
                 has_local_config,
+                embedded_glob: false,
             },
         );
     }
+}
+
+impl CacheEntry {
+    fn untrusted() -> Self {
+        Self {
+            status: TrustStatus::Untrusted,
+            has_local_config: false,
+            embedded_glob: false,
+        }
+    }
+}
+
+fn check_decision_file(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(unsafe_entry(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl Embedded {
+    fn load(&self, config: &Config) -> CacheEntry {
+        let mut entry = CacheEntry::untrusted();
+        let path = entry_path(&self.store, &self.root);
+        let decision = match check_decision_file(&path) {
+            Ok(false) => None,
+            Ok(true) => {
+                let Some(decision) = read_decision(&path, &self.root, true) else {
+                    // An unreadable exclusion must not be overridden by a glob or flag.
+                    entry.status = TrustStatus::Excluded;
+                    return entry;
+                };
+                Some(decision)
+            }
+            Err(err) => {
+                log::error!("Cannot check workspace trust decision: {err}");
+                entry.status = TrustStatus::Excluded;
+                return entry;
+            }
+        };
+        if decision.as_ref().is_some_and(|d| d.excluded) {
+            entry.status = TrustStatus::Excluded;
+        } else if !self.restricted {
+            if let Some(grant) = decision {
+                entry.status =
+                    if checked_workspace_hash(&self.root).is_ok_and(|hash| hash == grant.hash) {
+                        TrustStatus::Trusted
+                    } else {
+                        TrustStatus::Stale
+                    };
+            } else {
+                entry.embedded_glob = config.trusted_globs.is_match(&self.root)
+                    && checked_workspace_hash(&self.root).is_ok();
+                entry.has_local_config = self.root.join(".mitos").symlink_metadata().is_ok()
+                    || self.root.join(".jj").is_dir();
+            }
+        }
+        entry
+    }
+}
+
+fn canonical_directory(root: &Path) -> io::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    if !root.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(root)
 }
 
 fn within_session(root: &Path, path: &Path) -> bool {
@@ -554,7 +763,8 @@ struct DiskEntry {
     excluded: bool,
 }
 
-fn entry_path(store: &Path, workspace: &Path) -> PathBuf {
+/// The persistent decision file to watch for a canonical workspace.
+pub fn entry_path(store: &Path, workspace: &Path) -> PathBuf {
     store.join(path_filename(workspace))
 }
 
@@ -577,8 +787,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn read_entry(store: &Path, workspace: &Path) -> Option<DiskEntry> {
-    let path = entry_path(store, workspace);
-    let contents = match fs::read_to_string(&path) {
+    read_decision(&entry_path(store, workspace), workspace, false)
+}
+
+fn read_decision(path: &Path, workspace: &Path, strict: bool) -> Option<DiskEntry> {
+    let contents = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
@@ -589,7 +802,7 @@ fn read_entry(store: &Path, workspace: &Path) -> Option<DiskEntry> {
 
     let mut stored_path: Option<String> = None;
     let mut hash: Option<String> = None;
-    let mut excluded = false;
+    let mut excluded = None;
     for line in contents.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -603,13 +816,17 @@ fn read_entry(store: &Path, workspace: &Path) -> Option<DiskEntry> {
         match k {
             "path" => stored_path = Some(v.to_string()),
             "hash" => hash = Some(v.to_string()),
-            "excluded" => excluded = v == "true",
+            "excluded" => excluded = v.parse::<bool>().ok(),
             _ => {}
         }
     }
 
     // Sanity check that we didn't hit a path collision: the path inside the file should match the
     // workspace we looked up.
+    if strict && (stored_path.is_none() || excluded.is_none()) {
+        log::error!("Incomplete workspace trust decision: {path:?}");
+        return None;
+    }
     if let Some(stored) = stored_path
         && Path::new(&stored) != workspace
     {
@@ -619,7 +836,10 @@ fn read_entry(store: &Path, workspace: &Path) -> Option<DiskEntry> {
         return None;
     }
 
-    Some(DiskEntry { hash, excluded })
+    Some(DiskEntry {
+        hash,
+        excluded: excluded.unwrap_or(false),
+    })
 }
 
 fn write_entry(store: &Path, workspace: &Path, entry: &DiskEntry) -> io::Result<()> {
@@ -680,17 +900,78 @@ pub fn compute_workspace_hash(workspace: &Path) -> Option<String> {
 
     let mut files: Vec<PathBuf> = Vec::new();
     walk(&mitos_dir, &mut files);
-    if files.is_empty() {
-        return None;
-    }
     files.sort();
 
+    hash_files(&mitos_dir, &files, false).expect("standalone hash tolerates unreadable files")
+}
+
+/// Snapshot a native trust dialog without following links. A failed snapshot
+/// must never compare equal to the fingerprint of an empty workspace.
+pub fn embedded_workspace_hash(workspace: &Path) -> Option<String> {
+    checked_workspace_hash(workspace).unwrap_or_else(|_| Some("invalid".into()))
+}
+
+fn checked_workspace_hash(workspace: &Path) -> io::Result<Option<String>> {
+    if canonical_directory(workspace)?.as_os_str() != workspace.as_os_str() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Workspace root changed",
+        ));
+    }
+    let directory = workspace.join(".mitos");
+    match directory.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Err(unsafe_entry(&directory)),
+        Ok(_) => {}
+    }
+    let mut files = Vec::new();
+    checked_walk(&directory, &mut files)?;
+    files.sort();
+    hash_files(&directory, &files, true)
+}
+
+fn unsafe_entry(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Unsafe workspace configuration entry: {}", path.display()),
+    )
+}
+
+fn checked_walk(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        let kind = item.file_type()?;
+        if kind.is_dir() {
+            checked_walk(&path, files)?;
+        } else if kind.is_file() {
+            files.push(path);
+        } else {
+            return Err(unsafe_entry(&path));
+        }
+    }
+    Ok(())
+}
+
+fn hash_files(directory: &Path, files: &[PathBuf], strict: bool) -> io::Result<Option<String>> {
+    if files.is_empty() {
+        return Ok(None);
+    }
     let mut hasher = Sha256::new();
-    for file in &files {
-        let rel = file.strip_prefix(&mitos_dir).unwrap_or(file);
+    for file in files {
+        let rel = file.strip_prefix(directory).unwrap();
+        if strict
+            && (rel.to_str().is_none()
+                || !file.symlink_metadata()?.is_file()
+                || file.canonicalize()?.as_os_str() != file.as_os_str())
+        {
+            return Err(unsafe_entry(file));
+        }
         hash_field(&mut hasher, rel.to_string_lossy().as_bytes());
         match fs::read(file) {
             Ok(bytes) => hash_field(&mut hasher, &bytes),
+            Err(err) if strict => return Err(err),
             Err(err) => {
                 log::warn!("workspace hash: treating unreadable file {file:?} as empty: {err:?}");
                 hash_field(&mut hasher, &[]);
@@ -698,7 +979,7 @@ pub fn compute_workspace_hash(workspace: &Path) -> Option<String> {
         }
     }
     let digest = hasher.finalize();
-    Some(format!("sha256:{}", hex_encode(&digest)))
+    Ok(Some(format!("sha256:{}", hex_encode(&digest))))
 }
 
 /// Length-prefix a field before feeding it to the hasher.
@@ -746,6 +1027,146 @@ mod test {
         }
         let mut f = fs::File::create(path).unwrap();
         f.write_all(contents.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn embedded_decisions_apply_only_to_the_selected_workspace() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().canonicalize()?;
+        let root = parent.join("app");
+        let nested = root.join("child");
+        let other = parent.join("app-other");
+        let store = parent.join("store");
+        fs::create_dir_all(&nested)?;
+        fs::create_dir(&other)?;
+        let standalone = WorkspaceTrust::new(Config::default(), store.clone());
+        standalone.trust(&other)?;
+        let mut host = WorkspaceTrust::embedded(&root, store.clone(), Config::default(), false)?;
+        assert_eq!(host.language_session_root(), Some(root.as_path()));
+        assert!(!host.query(&root, TrustQuery::Lsp).is_trusted());
+        host.set_config(Config {
+            level: ImplicitTrustLevel::Insecure,
+            ..Config::default()
+        });
+        for query in [
+            TrustQuery::Lsp,
+            TrustQuery::Git,
+            TrustQuery::Dap,
+            TrustQuery::LocalConfig,
+        ] {
+            assert!(!host.query(&root, query).is_trusted());
+        }
+        host.trust_if_unchanged(&root, None)?;
+        assert!(host.allows_language_path(&root.join("new.rs")));
+        assert!(!host.allows_language_path(&other.join("new.rs")));
+        for path in [&nested, &other, &parent] {
+            assert_eq!(host.status(path), TrustStatus::Untrusted);
+            assert!(!host.query(path, TrustQuery::Lsp).is_trusted());
+            assert!(host.trust(path).is_err());
+            assert!(host.trust_if_unchanged(path, None).is_err());
+            assert!(host.untrust(path).is_err());
+            assert!(host.exclude(path).is_err());
+        }
+        assert_eq!(standalone.status(&root), TrustStatus::Trusted);
+        standalone.invalidate(&other);
+        assert_eq!(standalone.status(&other), TrustStatus::Trusted);
+        let recovery = WorkspaceTrust::embedded_restricted(&root, store.clone(), false)?;
+        assert!(!recovery.query(&root, TrustQuery::LocalConfig).is_trusted());
+        assert!(!recovery.query(&root, TrustQuery::Lsp).is_trusted());
+        recovery.untrust(&root)?;
+        host.invalidate(&root);
+        assert!(!host.query(&root, TrustQuery::Lsp).is_trusted());
+        standalone.invalidate(&root);
+        assert_eq!(standalone.status(&root), TrustStatus::Untrusted);
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_requires_current_approval_and_exclusion_beats_globs_and_flag() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let store = root.join("store");
+        let path = root.join(".mitos/config.toml");
+        let config = Config {
+            trusted_globs: build_trusted_globs(&["**".into()]),
+            ..Config::default()
+        };
+        let mut host = WorkspaceTrust::embedded(&root, store.clone(), config.clone(), false)?;
+        assert!(host.query(&root, TrustQuery::LocalConfig).is_trusted());
+        write_file(&path, "a = 1");
+        assert!(host.trust_if_unchanged(&root, None).is_err());
+        let expected = compute_workspace_hash(&root);
+        host.trust_if_unchanged(&root, expected.as_deref())?;
+        assert_eq!(host.status(&root), TrustStatus::Trusted);
+        write_file(&path, "a = 2");
+        assert!(host.trust_if_unchanged(&root, expected.as_deref()).is_err());
+        host.set_config(config.clone());
+        assert_eq!(host.status(&root), TrustStatus::Stale);
+        assert!(!host.query(&root, TrustQuery::LocalConfig).is_trusted());
+        assert!(!host.query(&root, TrustQuery::Lsp).is_trusted());
+        let flagged = WorkspaceTrust::embedded(&root, store.clone(), config.clone(), true)?;
+        assert!(flagged.query(&root, TrustQuery::Lsp).is_trusted());
+        for query in [TrustQuery::Dap, TrustQuery::Git, TrustQuery::LocalConfig] {
+            assert!(!flagged.query(&root, query).is_trusted());
+        }
+        flagged.exclude(&root)?;
+        let restarted = WorkspaceTrust::embedded(&root, store, config, true)?;
+        restarted.deny_once(&root);
+        assert_eq!(
+            restarted.query(&root, TrustQuery::Lsp),
+            TrustStatus::Excluded
+        );
+        assert_eq!(
+            restarted.query(&root, TrustQuery::LocalConfig),
+            TrustStatus::Excluded
+        );
+        assert!(!restarted
+            .query(&root.join(".mitos"), TrustQuery::Lsp)
+            .is_trusted());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_rejects_linked_and_special_files_even_with_globs() -> io::Result<()> {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().canonicalize()?;
+        let root = parent.join("app");
+        let outside = parent.join("other");
+        let alias = parent.join("alias");
+        let directory = root.join(".mitos");
+        fs::create_dir(&root)?;
+        symlink(&root, &alias)?;
+        write_file(&outside.join("config.toml"), "a = 1");
+        symlink(&outside, root.join("escape"))?;
+        let config = Config {
+            trusted_globs: build_trusted_globs(&["**".into()]),
+            ..Config::default()
+        };
+        let host = WorkspaceTrust::embedded(&alias, parent.join("store"), config, true)?;
+        assert_eq!(host.language_session_root(), Some(root.as_path()));
+        assert!(!host.allows_language_path(&root.join("escape/config.toml")));
+        host.trust(&root)?;
+        symlink(&outside, &directory)?;
+        host.invalidate(&root);
+        assert_eq!(host.status(&root), TrustStatus::Stale);
+        assert!(host.trust(&root).is_err());
+        host.untrust(&root)?;
+        assert!(!host.query(&root, TrustQuery::LocalConfig).is_trusted());
+        fs::remove_file(&directory)?;
+        fs::create_dir(&directory)?;
+        let file = directory.join("config.toml");
+        symlink(outside.join("config.toml"), &file)?;
+        let snapshot = embedded_workspace_hash(&root);
+        assert!(host.trust_if_unchanged(&root, snapshot.as_deref()).is_err());
+        fs::remove_file(&file)?;
+        assert!(host.trust_if_unchanged(&root, snapshot.as_deref()).is_err());
+        let _listener = UnixListener::bind(file)?;
+        host.invalidate(&root);
+        assert!(!host.query(&root, TrustQuery::LocalConfig).is_trusted());
+        assert!(host.trust(&root).is_err());
+        Ok(())
     }
 
     #[test]
@@ -825,8 +1246,10 @@ mod test {
         restored.exclude(&workspace).unwrap();
         assert_eq!(restored.status(&workspace), TrustStatus::Excluded);
         assert_eq!(independent.status(&workspace), TrustStatus::Untrusted);
-        let restarted =
-            WorkspaceTrust::new(Config::default(), restored.store().unwrap().to_owned());
+        let restarted = WorkspaceTrust::new(
+            Config::default(),
+            restored.store_for(&workspace).unwrap().to_owned(),
+        );
         assert_eq!(restarted.status(&workspace), TrustStatus::Excluded);
         restored.deny_once(&workspace);
         assert_eq!(restored.status(&workspace), TrustStatus::Untrusted);

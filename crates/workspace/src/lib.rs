@@ -17,6 +17,14 @@ pub struct ResolvedWorkspace {
 }
 
 impl ResolvedWorkspace {
+    /// Use the host-selected directory even when a parent has workspace markers.
+    pub fn at_root(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            is_workspace: true,
+        }
+    }
+
     pub fn current() -> Self {
         Self::resolve(current_working_dir())
     }
@@ -60,6 +68,9 @@ mod tests {
         std::fs::create_dir(directory.path().join(".mitos")).unwrap();
         let marked = ResolvedWorkspace::resolve(&child);
         assert_eq!(marked.root(), directory.path());
+        let selected = ResolvedWorkspace::at_root(&child);
+        assert_eq!(selected.root(), child);
+        assert!(selected.is_workspace());
         assert!(marked.is_workspace());
         assert_ne!(before.root(), marked.root());
         std::fs::remove_dir(directory.path().join(".mitos")).unwrap();

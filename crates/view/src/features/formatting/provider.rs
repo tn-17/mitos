@@ -70,7 +70,13 @@ impl Document {
         snapshot: buffer::Snapshot,
         origin: Option<ViewId>,
     ) -> Option<PreparedFormat> {
-        if self.is_content_readonly() {
+        if self.is_content_readonly()
+            || (editor.workspace_trust.language_session_root().is_some()
+                && (!editor.config().lsp.enable
+                    || !self
+                        .path()
+                        .is_some_and(|path| editor.workspace_trust.allows_language_path(path))))
+        {
             return None;
         }
         let text = snapshot.text().clone();
@@ -149,12 +155,24 @@ impl Document {
 
                 Ok(text_diff::compare_ropes(&text, &Rope::from(str)))
             };
+            let session = editor
+                .session_formatters
+                .as_ref()
+                .map(|(_, handle)| handle.clone());
             return Some(PreparedFormat {
                 server: None,
                 future: async move {
-                    tokio::time::timeout(std::time::Duration::from_secs(timeout), formatting_future)
-                        .await
-                        .map_err(|_| FormatterError::Timeout(timeout))?
+                    let timed = tokio::time::timeout(
+                        std::time::Duration::from_secs(timeout),
+                        formatting_future,
+                    );
+                    let result = match session {
+                        Some(handle) => event::cancelable_future(timed, handle)
+                            .await
+                            .ok_or(FormatterError::SessionChanged)?,
+                        None => timed.await,
+                    };
+                    result.map_err(|_| FormatterError::Timeout(timeout))?
                 }
                 .boxed(),
             });
@@ -196,6 +214,8 @@ impl Document {
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum FormatterError {
+    #[error("Formatter cancelled because the workspace configuration changed")]
+    SessionChanged,
     #[error("Language server '{server}' failed to format: {error}")]
     LanguageServer {
         server: String,

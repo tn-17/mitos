@@ -129,10 +129,25 @@ impl Command {
                 match command.action {
                     CommandAction::Deferred(run) => {
                         let remaining = std::mem::take(sequence);
+                        // A deferred action can outlive the grant that supplied its
+                        // key binding. Never resume that sequence under a new profile.
+                        let session =
+                            cx.editor.workspace_trust.language_session_root().map(|_| {
+                                std::sync::Arc::downgrade(&cx.editor.syn_loader.load_full())
+                            });
                         run(
                             cx,
                             args,
-                            Box::new(move |compositor, cx| remaining.resume(compositor, cx)),
+                            Box::new(move |compositor, cx| {
+                                if session.is_some_and(|old| {
+                                    !old.ptr_eq(&std::sync::Arc::downgrade(
+                                        &cx.editor.syn_loader.load_full(),
+                                    ))
+                                }) {
+                                    return;
+                                }
+                                remaining.resume(compositor, cx);
+                            }),
                         )
                         .map(Some)
                     }

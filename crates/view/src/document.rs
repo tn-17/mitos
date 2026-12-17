@@ -353,8 +353,11 @@ impl Document {
 
     /// Detect the language and initialize syntax without delaying file loading.
     pub(crate) fn detect_language(&mut self, loader: &Arc<syntax::Loader>) {
-        self.invalidate_language_features();
-        self.language = self.detect_language_config(loader);
+        let language = self.detect_language_config(loader);
+        let same_language =
+            self.language_name() == language.as_ref().map(|lang| lang.language_id.as_str());
+        self.invalidate_language_features(same_language);
+        self.language = language;
         self.initialize_syntax(loader.clone());
     }
 
@@ -385,7 +388,7 @@ impl Document {
         }
         self.pending_syntax = None;
         self.syntax_loader = loader.clone();
-        self.invalidate_language_features();
+        self.invalidate_language_features(false);
         self.language = language_config;
         self.syntax = self.parse_syntax(loader);
     }

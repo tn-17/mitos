@@ -88,12 +88,9 @@ impl StartupContext {
                     // Focus changes do not retarget startup. Closing its source or
                     // revoking workspace trust does prevent further startup requests.
                     if let StartupOrigin::Document(document) = self.origin
-                        && !editor.document(document).is_some_and(|doc| {
-                            editor
-                                .workspace_trust
-                                .query(doc.workspace_root(), workspace::trust::TrustQuery::Dap)
-                                .is_trusted()
-                        })
+                        && !editor
+                            .document(document)
+                            .is_some_and(|doc| editor.may_debug(doc))
                     {
                         editor.debugger.remove_session(self.id);
                         return;
