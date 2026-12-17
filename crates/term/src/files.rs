@@ -29,6 +29,7 @@ pub(crate) fn explorer_options(config: &editor_config::FileExplorerConfig) -> se
         git_exclude: config.git_exclude,
         // The explorer lists one level, including metadata directories and aliases.
         exclude_vcs: false,
+        exclude_symlinks: false,
         deduplicate_links: false,
         max_depth: Some(1),
         custom_ignore_files: ignore_files(),

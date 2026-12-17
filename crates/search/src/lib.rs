@@ -153,7 +153,7 @@ impl Search {
             path,
             Some(text),
             || false,
-            |matched| {
+            |matched, _| {
                 results.push(matched);
                 ControlFlow::Continue(())
             },
@@ -199,6 +199,20 @@ impl Search {
         is_cancelled: impl Fn() -> bool + Sync,
         emit: impl Fn(Match) -> ControlFlow<()> + Sync,
     ) {
+        self.run_with_line(root, options, documents, is_cancelled, |matched, _| {
+            emit(matched)
+        });
+    }
+
+    /// Like `run`, also borrowing the source line containing the start of each match.
+    pub fn run_with_line(
+        &self,
+        root: &Path,
+        options: &Options,
+        documents: &HashMap<PathBuf, Rope>,
+        is_cancelled: impl Fn() -> bool + Sync,
+        emit: impl Fn(Match, &str) -> ControlFlow<()> + Sync,
+    ) {
         let stopped = AtomicBool::new(false);
         let cancelled = || stopped.load(Ordering::Relaxed) || is_cancelled();
         let searcher = searcher();
@@ -231,8 +245,8 @@ impl Search {
                     entry.path(),
                     snapshot,
                     cancelled,
-                    |matched| {
-                        let flow = emit(matched);
+                    |matched, line| {
+                        let flow = emit(matched, line);
                         if flow.is_break() {
                             stopped.store(true, Ordering::Relaxed);
                         }
@@ -265,7 +279,7 @@ fn search_file(
     path: &Path,
     text: Option<&Rope>,
     cancelled: impl Fn() -> bool,
-    mut emit: impl FnMut(Match) -> ControlFlow<()>,
+    mut emit: impl FnMut(Match, &str) -> ControlFlow<()>,
 ) -> std::io::Result<()> {
     let sink = MatchSink(|matched: &SinkMatch<'_>| {
         if cancelled() {
@@ -292,13 +306,19 @@ fn search_file(
         ) else {
             return Ok(true);
         };
-        let flow = emit(Match {
-            path: path.to_owned(),
-            line_start,
-            line_end,
-            match_start_col,
-            match_end_col,
-        });
+        let prefix = &matched.bytes()[..found.start() - range.start];
+        let start = memchr::memrchr(b'\n', prefix).map_or(0, |i| i + 1);
+        let line = line_content[start..].lines().next().unwrap_or_default();
+        let flow = emit(
+            Match {
+                path: path.to_owned(),
+                line_start,
+                line_end,
+                match_start_col,
+                match_end_col,
+            },
+            line,
+        );
         Ok(flow.is_continue() && !cancelled())
     });
     if let Some(text) = text {

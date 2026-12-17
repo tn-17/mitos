@@ -13,6 +13,9 @@ pub struct Options {
     pub ignore: bool,
     pub require_git: bool,
     pub follow_symlinks: bool,
+    /// Skip symbolic links entirely, including links to regular files.
+    /// Takes precedence over `follow_symlinks` and `deduplicate_links`.
+    pub exclude_symlinks: bool,
     pub deduplicate_links: bool,
     pub git_ignore: bool,
     pub git_global: bool,
@@ -30,6 +33,7 @@ impl Default for Options {
             ignore: true,
             require_git: true,
             follow_symlinks: true,
+            exclude_symlinks: false,
             deduplicate_links: true,
             git_ignore: true,
             git_global: true,
@@ -46,19 +50,21 @@ impl Options {
         let absolute_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let deduplicate_links = self.deduplicate_links;
         let exclude_vcs = self.exclude_vcs;
+        let exclude_symlinks = self.exclude_symlinks;
         let mut walker = WalkBuilder::new(root);
         walker
             .hidden(self.hidden)
             .parents(self.parents)
             .ignore(self.ignore)
-            .follow_links(self.follow_symlinks)
+            .follow_links(self.follow_symlinks && !exclude_symlinks)
             .require_git(self.require_git)
             .git_ignore(self.git_ignore)
             .git_global(self.git_global)
             .git_exclude(self.git_exclude)
             .max_depth(self.max_depth)
             .filter_entry(move |entry| {
-                should_include(entry, &absolute_root, deduplicate_links, exclude_vcs)
+                !(exclude_symlinks && entry.path_is_symlink())
+                    && should_include(entry, &absolute_root, deduplicate_links, exclude_vcs)
             });
         for filename in &self.custom_ignore_files {
             walker.add_custom_ignore_filename(filename);

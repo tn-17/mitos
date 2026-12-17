@@ -57,10 +57,20 @@ impl Request {
         cancelled: impl Fn() -> bool + Send + Sync + 'static,
         emit: impl Fn(search::Match) -> ControlFlow<()> + Send + Sync + 'static,
     ) -> anyhow::Result<()> {
+        self.run_with_line(cancelled, move |matched, _| emit(matched))
+            .await
+    }
+
+    /// Stream matches with their starting line borrowed from the searched snapshot or file.
+    pub async fn run_with_line(
+        self,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+        emit: impl Fn(search::Match, &str) -> ControlFlow<()> + Send + Sync + 'static,
+    ) -> anyhow::Result<()> {
         let mut task = event::TaskController::new();
         let cancel = task.restart();
         tokio::task::spawn_blocking(move || {
-            self.search.run(
+            self.search.run_with_line(
                 &self.config.root,
                 &self.config.options,
                 &self.documents,
