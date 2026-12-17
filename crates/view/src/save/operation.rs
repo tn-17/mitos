@@ -219,6 +219,7 @@ impl SaveOperation {
                 self.request.doc_id,
                 self.request.path,
                 self.request.force,
+                false,
                 self.activity,
             )
             .map_err(SaveError::Write)?;

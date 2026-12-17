@@ -317,15 +317,16 @@ impl Document {
         anyhow::Error,
     > {
         let path = path.map(|path| path.into());
-        self.save_impl(path, force)
+        self.save_impl(path, force, false)
     }
 
     /// The `Document`'s text is encoded according to its encoding and written to the file located
     /// at its `path()`.
-    fn save_impl(
+    pub(crate) fn save_impl(
         &mut self,
         path: Option<PathBuf>,
         force: bool,
+        require_new: bool,
     ) -> Result<
         impl Future<Output = Result<DocumentSavedEvent, anyhow::Error>> + 'static + Send + use<>,
         anyhow::Error,
@@ -353,7 +354,7 @@ impl Document {
                 // A save-as has its own baseline. If the destination is absent at
                 // submission, a concurrent creator must win even on coarse timestamps.
                 let path = stdx::path::canonicalize(path);
-                let create_new = !force && !path.try_exists()?;
+                let create_new = require_new || (!force && !path.try_exists()?);
                 (path, create_new)
             }
             None => (

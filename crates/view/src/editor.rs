@@ -502,7 +502,13 @@ impl Editor {
         path: Option<P>,
         force: bool,
     ) -> anyhow::Result<()> {
-        self.save_with_activity(doc_id, path.map(Into::into), force, None)
+        self.save_with_activity(doc_id, path.map(Into::into), force, false, None)
+    }
+
+    /// Queue an exact snapshot for a new destination. Never replace the leaf,
+    /// even if it appeared after the host selected this path.
+    pub fn save_as_new(&mut self, doc_id: DocumentId, path: PathBuf) -> anyhow::Result<()> {
+        self.save_with_activity(doc_id, Some(path), false, true, None)
     }
 
     pub(crate) fn save_with_activity(
@@ -510,6 +516,7 @@ impl Editor {
         doc_id: DocumentId,
         path: Option<PathBuf>,
         force: bool,
+        require_new: bool,
         activity: Option<crate::activity::ActivityGuard>,
     ) -> anyhow::Result<()> {
         let target = path
@@ -539,7 +546,7 @@ impl Editor {
             })
             .collect();
         let created = save_path.as_ref().is_some_and(|path| !path.exists());
-        let doc_save_future = doc.save(path, force)?;
+        let doc_save_future = doc.save_impl(path, force, require_new)?;
 
         // When a file is written to, notify the file event handler, unless the
         // watcher already covers it, in which case filesentry reports the write.
