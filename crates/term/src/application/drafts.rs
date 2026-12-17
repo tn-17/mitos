@@ -1,4 +1,4 @@
-//! Opt-in snapshots of dirty file buffers, owned by a recovery instance.
+//! Workspace-policy-controlled snapshots of dirty file buffers.
 
 pub use super::draft_policy::DraftPolicy;
 use super::{
@@ -27,7 +27,7 @@ use std::{
 };
 use tui::{buffer::Buffer, widgets::Cell};
 use view::{
-    editor::{Action, FileLoader, LoadedFile},
+    editor::{Action, FileLoader, LoadedFile, SelectionSnapshot},
     events::{DocumentDidClose, DocumentDidSave},
     features::change_review::Review,
     graphics::Rect,
@@ -78,6 +78,7 @@ struct Capture {
     id: DocumentId,
     version: Version,
     text: Rope,
+    selection: Option<SelectionSnapshot>,
 }
 
 impl Capture {
@@ -89,7 +90,16 @@ impl Capture {
                 path: path.to_owned(),
             },
             text: doc.text().clone(),
+            selection: None,
         }
+    }
+
+    fn with_selection(mut self, editor: &Editor, doc: &Document) -> Self {
+        self.selection = doc
+            .try_selection(editor.tree.focus())
+            .or_else(|| doc.selections().next())
+            .map(|selection| SelectionSnapshot::capture(self.text.slice(..), selection));
+        self
     }
 }
 
@@ -160,7 +170,9 @@ impl Drafts {
             .into_iter()
             .filter_map(|(doc, path)| {
                 let capture = Capture::new(doc, path);
-                state.request(&capture).then_some(capture)
+                state
+                    .request(&capture)
+                    .then(|| capture.with_selection(editor, doc))
             })
             .collect();
         drop(state);
@@ -330,11 +342,12 @@ impl DraftWriter {
         self.write_permitted(capture)
     }
 
-    fn write_permitted(&self, capture: Capture) -> anyhow::Result<bool> {
+    fn write_permitted(&self, mut capture: Capture) -> anyhow::Result<bool> {
         let path = checkpoint_path(self.directory(), capture.id);
         let record = Draft {
             path: capture.version.path.as_os_str().to_owned(),
             text: capture.text.to_string(),
+            selection: capture.selection.take(),
         };
         let temporary = prepare_checkpoint(&path, &record)?;
         self.publish(&capture, temporary, &path)
@@ -364,14 +377,19 @@ impl DraftWriter {
         Ok(true)
     }
 
-    fn checkpoint_recovered(&self, doc: &Document, path: &Path) -> anyhow::Result<bool> {
+    fn checkpoint_recovered(
+        &self,
+        editor: &Editor,
+        doc: &Document,
+        path: &Path,
+    ) -> anyhow::Result<bool> {
         if !self.accepts(path) || draft_path(doc) != Some(path) {
             return Ok(false);
         }
         let capture = Capture::new(doc, path);
         if self.0.state.lock().unwrap().request(&capture) {
             // The transfer already holds the workspace's shared policy lock.
-            self.write_permitted(capture)
+            self.write_permitted(capture.with_selection(editor, doc))
         } else {
             Ok(false)
         }
@@ -411,6 +429,8 @@ fn draft_files(directory: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
 struct Draft {
     path: OsString,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<SelectionSnapshot>,
 }
 
 impl Draft {
@@ -678,47 +698,87 @@ impl DraftReview {
         self.base.as_ref().err().map(String::as_str)
     }
 
-    fn reclaim(&self, writer: &DraftWriter) -> anyhow::Result<(Instance, File)> {
+    fn reclaim(
+        &self,
+        writer: &DraftWriter,
+    ) -> anyhow::Result<(Instance, File, Option<SelectionSnapshot>)> {
         let (previous, permission, draft) = self.candidate.claim(writer)?;
         if draft.text != self.text {
             bail!("Draft changed. Open :recover again");
         }
-        Ok((previous, permission))
+        Ok((previous, permission, draft.selection))
     }
 
     fn apply(&self, editor: &mut Editor, writer: &DraftWriter) -> anyhow::Result<()> {
         let Ok(snapshot) = &self.base else {
             bail!("Disk text is unavailable for recovery review");
         };
-        let (previous, _permission) = self.reclaim(writer)?;
+        let (previous, _permission, mut selection) = self.reclaim(writer)?;
         let base = &snapshot.text;
         let path = self.path();
         let (file, missing) = load_disk(&editor.file_loader(), path)?;
         if file.text() != Some(base) || missing != snapshot.missing {
             bail!("File changed on disk. Open :recover again");
         }
-        if editor
-            .document_by_path(path)
-            .is_some_and(|doc| doc.is_modified() || doc.text() != base)
-        {
+        // Reuse a restored split instead of replacing the user's other pane.
+        let open = editor.document_by_path(path);
+        if open.is_some_and(|doc| doc.is_modified() || doc.text() != base) {
             bail!("Open buffer differs from disk. Save, reload, or close it before recovery");
         }
-        let id = editor.finish_file_open(file, Action::Replace)?;
+        let visible = open.and_then(|doc| {
+            editor
+                .tree
+                .views()
+                .filter(|(view, _)| view.document_id() == doc.id())
+                .max_by_key(|(_, focused)| *focused)
+                .map(|(view, _)| (view.id, doc.id()))
+        });
+        let id = if let Some((view, id)) = visible {
+            editor.focus(view);
+            id
+        } else {
+            editor.finish_file_open(file, Action::Replace)?
+        };
         let doc = editor.document(id).expect("file opened for recovery");
         if doc.is_modified() || doc.text() != base {
             bail!("Open buffer differs from disk. Save, reload, or close it before recovery");
         }
         let version = doc.version();
         if snapshot.missing || base != self.text() {
+            // Mapping a whole-buffer replacement normally expands a single cursor
+            // to cover all inserted text. Restore each split's own selection instead.
+            let panes: Vec<_> = editor
+                .tree
+                .views()
+                .filter(|(view, _)| view.document_id() == id)
+                .map(|(view, focused)| {
+                    let saved = if focused { selection.take() } else { None };
+                    let saved = saved.unwrap_or_else(|| {
+                        SelectionSnapshot::capture(base.slice(..), doc.selection(view.id))
+                    });
+                    (view.id, saved)
+                })
+                .collect();
             let changes = Transaction::change(
                 base,
                 [(0, base.len_chars(), Some(self.text().into()))].into_iter(),
             );
             editor.apply_document_changes(id, version, changes.changes())?;
+            for (view, saved) in panes {
+                let doc = editor
+                    .document_mut(id)
+                    .expect("recovered buffer is still open");
+                if let Some(selection) = saved.resolve(doc.text().slice(..)) {
+                    doc.set_open_selection(view, selection);
+                } else {
+                    doc.reset_selection(view);
+                }
+                editor.ensure_cursor_in_view(view);
+            }
             // Transfer ownership only after the newly recovered buffer is checkpointed.
             let doc = editor.document(id).expect("recovered buffer is still open");
             if !writer
-                .checkpoint_recovered(doc, path)
+                .checkpoint_recovered(editor, doc, path)
                 .unwrap_or_else(|error| {
                     log::warn!("Could not transfer recovery draft: {error:#}");
                     false
@@ -739,7 +799,7 @@ impl DraftReview {
     }
 
     fn discard(&self, writer: &DraftWriter) -> anyhow::Result<()> {
-        let (previous, _permission) = self.reclaim(writer)?;
+        let (previous, _permission, _) = self.reclaim(writer)?;
         fs::remove_file(&self.candidate.file)?;
         previous.clean_if_empty();
         Ok(())
@@ -845,6 +905,7 @@ mod tests {
             &Draft {
                 path: path.as_os_str().to_owned(),
                 text: "recovered\n".into(),
+                selection: None,
             },
         )?;
         drop(previous);
@@ -944,6 +1005,7 @@ mod tests {
             &Draft {
                 path: path.into_os_string(),
                 text: "replacement".into(),
+                selection: None,
             },
         )?;
         assert!(review.discard(writer).is_err());
@@ -1062,6 +1124,7 @@ mod tests {
                 path: root.path().join("notes.txt"),
             },
             text: Rope::from(text),
+            selection: None,
         };
         let previous = capture(1, "saved");
         let next = capture(2, "still editing");
@@ -1101,6 +1164,7 @@ mod tests {
                 path: workspace.join("notes.txt"),
             },
             text: Rope::from(text),
+            selection: None,
         };
         let original = capture(1, "before denial");
         assert!(writer.0.state.lock().unwrap().request(&original));
@@ -1136,6 +1200,7 @@ mod tests {
         let draft = Draft {
             path: path.clone().into_os_string(),
             text: "unsaved".into(),
+            selection: None,
         };
         let file = previous.directory.join("draft-1.json");
         super::super::session::write_checkpoint(&file, &draft)?;

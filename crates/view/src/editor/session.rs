@@ -263,6 +263,7 @@ mod tests {
 
     fn restore(editor: &mut Editor, layout: LayoutSnapshot<ViewSnapshot>) {
         let id = doc!(editor).id();
+        editor.close(editor.tree.focus());
         assert!(editor.restore_view_layout(layout, |state| (0, state), |_| Some(id)));
     }
 
