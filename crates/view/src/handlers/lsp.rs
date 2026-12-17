@@ -37,7 +37,8 @@ impl Editor {
             .iter()
             .filter_map(|(_, config, path)| {
                 Some(
-                    crate::language_servers::language_server_root(
+                    crate::language_servers::editor_server_root(
+                        &self.workspace_trust,
                         config.as_ref()?,
                         path.as_deref(),
                         &self.config().lsp.workspace_roots,

@@ -27,6 +27,14 @@ pub struct CompletionData {
     icons: bool,
 }
 
+fn completion_label(item: &CompletionItem) -> &str {
+    match item {
+        CompletionItem::Lsp(item) => &item.item.label,
+        CompletionItem::Path(item) | CompletionItem::Word(item) => &item.label,
+        CompletionItem::Snippet(item) => &item.text.label,
+    }
+}
+
 impl menu::Item for CompletionItem {
     type Data = CompletionData;
 
@@ -42,15 +50,7 @@ impl menu::Item for CompletionItem {
             CompletionItem::Path(_) | CompletionItem::Word(_) | CompletionItem::Snippet(_) => false,
         };
 
-        let label = match self {
-            CompletionItem::Lsp(LspCompletionItem { item, .. }) => item.label.as_str(),
-            CompletionItem::Path(TextCompletion { label, .. })
-            | CompletionItem::Word(TextCompletion { label, .. })
-            | CompletionItem::Snippet(SnippetCompletion {
-                text: TextCompletion { label, .. },
-                ..
-            }) => label,
-        };
+        let label = completion_label(self);
 
         let kind = match self {
             CompletionItem::Lsp(LspCompletionItem { item, .. }) => match item.kind {
@@ -331,6 +331,21 @@ impl Completion {
         let menu = self.popup.contents_mut();
         menu.ensure_cursor_in_bounds();
         menu.notify_selection(editor);
+        self.resolve_selection(editor);
+    }
+
+    pub(crate) fn items(&self, limit: usize) -> Vec<(String, bool)> {
+        self.popup
+            .contents()
+            .centered_items(limit)
+            .map(|(item, selected)| (completion_label(item).to_owned(), selected))
+            .collect()
+    }
+
+    fn resolve_selection(&mut self, editor: &mut Editor) {
+        if let Some(CompletionItem::Lsp(option)) = self.popup.contents_mut().selection_mut() {
+            self.resolve_handler.ensure_item_resolved(editor, option);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -370,7 +385,12 @@ impl Component for Completion {
     }
 
     fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
-        self.popup.handle_event(event, cx)
+        let result = self.popup.handle_event(event, cx);
+        // Embedded frontends dispatch keys without a terminal frame update.
+        if matches!(result, EventResult::Consumed(None)) {
+            self.resolve_selection(cx.editor);
+        }
+        result
     }
 
     fn required_size(&mut self, viewport: (u16, u16)) -> Option<(u16, u16)> {
@@ -379,9 +399,6 @@ impl Component for Completion {
 
     fn update(&mut self, area: Rect, cx: &mut Context) {
         self.popup.update(area, cx);
-        if let Some(CompletionItem::Lsp(option)) = self.popup.contents_mut().selection_mut() {
-            self.resolve_handler.ensure_item_resolved(cx.editor, option);
-        }
     }
 
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut DrawContext) {

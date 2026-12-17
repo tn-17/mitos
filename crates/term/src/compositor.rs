@@ -380,6 +380,26 @@ impl Compositor {
         }
     }
 
+    fn completion(&self) -> Option<&crate::ui::Completion> {
+        self.layers
+            .iter()
+            .find_map(|layer| (layer.as_ref() as &dyn Any).downcast_ref::<crate::ui::EditorView>())
+            .and_then(|editor| editor.completion.as_ref())
+    }
+
+    /// Whether insert-mode input can be handled by the completion menu.
+    pub fn has_completion(&self) -> bool {
+        self.completion().is_some()
+    }
+
+    /// Ranked labels and selection flags, centered on the current choice.
+    /// A newly opened menu has no selection and starts at the first match.
+    pub fn completion_items(&self, limit: usize) -> Vec<(String, bool)> {
+        self.completion()
+            .map(|completion| completion.items(limit))
+            .unwrap_or_default()
+    }
+
     pub fn has_component<T: Any>(&self) -> bool {
         self.layers
             .iter()

@@ -57,17 +57,34 @@ impl Editor {
         let config = doc.config.load();
         let root_dirs = &config.lsp.workspace_roots;
 
-        let workspace = doc.workspace_root();
-        let trust = self.workspace_trust.query(workspace, TrustQuery::Lsp);
-        if !trust.is_trusted() {
+        // A host grant covers actual files, not a guessed ancestor. A symlink
+        // can point outside even when the document's workspace looks trusted.
+        let trusted = if self.workspace_trust.language_session_root().is_some() {
+            path.is_some_and(|path| {
+                self.workspace_trust
+                    .query(path, TrustQuery::Lsp)
+                    .is_trusted()
+            })
+        } else {
+            self.workspace_trust
+                .query(doc.workspace_root(), TrustQuery::Lsp)
+                .is_trusted()
+        };
+        if !trusted {
             return;
         }
 
         // store only successfully started language servers
         let status_sender = self.handlers.status.clone();
         let language_servers = lang.as_ref().map_or_else(HashMap::default, |language| {
+            let root = crate::language_servers::editor_server_root(
+                &self.workspace_trust,
+                language,
+                path,
+                root_dirs,
+            );
             self.language_servers
-                .get(language, path, root_dirs, config.lsp.completion.snippets)
+                .get(language, &root, config.lsp.completion.snippets)
                 .filter_map(|(lang, client)| match client {
                     Ok(client) => Some((lang, client)),
                     Err(err) => {
@@ -186,7 +203,15 @@ impl Editor {
             .language
             .clone()
             .context("LSP not defined for the current document")?;
-        let path = doc.path().map(ToOwned::to_owned);
+        if self.workspace_trust.language_session_root().is_some()
+            && !doc.path().is_some_and(|path| {
+                self.workspace_trust
+                    .query(path, TrustQuery::Lsp)
+                    .is_trusted()
+            })
+        {
+            bail!("Cannot restart language servers outside the language workspace");
+        }
 
         let language_servers: Vec<_> = config
             .language_servers
@@ -257,19 +282,26 @@ impl Editor {
         let mut errors = Vec::new();
         // With no explicit names, refresh below selects one candidate per group.
         // An explicit name is started first, overriding the group's preference.
-        for server in servers {
-            if let Err(err) = self
-                .language_servers
-                .restart_server(
-                    server,
-                    &config,
-                    path.as_deref(),
-                    &editor_config.lsp.workspace_roots,
-                    editor_config.lsp.completion.snippets,
-                )
-                .transpose()
-            {
-                errors.push(err.to_string());
+        if !servers.is_empty() {
+            let root = crate::language_servers::editor_server_root(
+                &self.workspace_trust,
+                &config,
+                self.documents[&document].path(),
+                &editor_config.lsp.workspace_roots,
+            );
+            for server in servers {
+                if let Err(err) = self
+                    .language_servers
+                    .restart_server(
+                        server,
+                        &config,
+                        &root,
+                        editor_config.lsp.completion.snippets,
+                    )
+                    .transpose()
+                {
+                    errors.push(err.to_string());
+                }
             }
         }
 

@@ -9,6 +9,11 @@ pub(crate) struct Attachment {
 }
 
 impl Document {
+    /// Includes clients still initializing, before `language_servers` exposes them.
+    pub fn has_attached_language_servers(&self) -> bool {
+        !self.language_servers.is_empty()
+    }
+
     /// Maintains the order and feature routing configured in the language-server array.
     pub fn language_servers(&self) -> impl Iterator<Item = &lsp_client::Client> {
         self.language_servers_matching_config(None)

@@ -37,6 +37,19 @@ impl Editor {
             );
             return;
         }
+        // A language-only host has not delegated file edits to server requests.
+        // Reject even unannotated edits, which otherwise need no confirmation.
+        if self.workspace_trust.language_session_root().is_some() {
+            completed(
+                self,
+                Ok(lsp::ApplyWorkspaceEditResponse {
+                    applied: false,
+                    failure_reason: Some("Server-initiated workspace edits are disabled".into()),
+                    failed_change: None,
+                }),
+            );
+            return;
+        }
         let context = crate::workspace_edit::confirmation::EditContext {
             label: params.label,
             is_refactoring: params

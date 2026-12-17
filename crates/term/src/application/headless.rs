@@ -1,6 +1,6 @@
 //! Editor and presentation services for a host that owns input, drawing and the runtime.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use arc_swap::{access::Map, ArcSwap};
 use futures_util::StreamExt;
@@ -54,7 +54,45 @@ impl Headless {
         Self::with_file_watching(config, area, true)
     }
 
-    fn with_file_watching(mut config: Config, area: Rect, enabled: bool) -> Self {
+    /// Opt into bundled language definitions and native servers for this root only.
+    /// The host owns consent: no user or project configuration or trust store is read.
+    pub fn language_workspace(mut config: Config, area: Rect, root: &Path) -> anyhow::Result<Self> {
+        let trust = WorkspaceTrust::language_session(root)?;
+        let languages =
+            language::loader::default_lang_loader(loader::syntax::Resources::new(Vec::new()));
+        config.editor.lsp.enable = true;
+        config.editor.lsp.signature_help.auto_trigger = false;
+        config.editor.lsp.code_lenses.enable = false;
+        config.editor.lsp.inlay_hints.enable = false;
+        config.editor.lsp.document_highlight.auto_trigger = false;
+        config.editor.lsp.color_swatches.enable = false;
+        config.editor.lsp.semantic_tokens.enable = false;
+        config.editor.format.on_save = false;
+        config.editor.format.on_type = false;
+        config.editor.inline_completion.auto_trigger = false;
+        config.editor.auto_info = false;
+        Ok(Self::build(config, area, true, languages, trust))
+    }
+
+    fn with_file_watching(config: Config, area: Rect, enabled: bool) -> Self {
+        let trust = WorkspaceTrust::new(
+            trust::Config {
+                level: ImplicitTrustLevel::None,
+                prompt: false,
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        Self::build(config, area, enabled, language::Loader::default(), trust)
+    }
+
+    fn build(
+        mut config: Config,
+        area: Rect,
+        enabled: bool,
+        languages: language::Loader,
+        trust: WorkspaceTrust,
+    ) -> Self {
         config.editor.files.watch.enable = enabled;
         config.editor.files.watch.watch_vcs = false;
         config.editor.files.reload.enable = enabled;
@@ -73,20 +111,12 @@ impl Headless {
             anyhow::bail!("Embedded editor configuration is fixed")
         }));
         handlers::register_hooks(handlers.events());
-        let trust = WorkspaceTrust::new(
-            trust::Config {
-                level: ImplicitTrustLevel::None,
-                prompt: false,
-                ..Default::default()
-            },
-            Default::default(),
-        );
         let editor = Editor::new(
             area,
             Arc::new(theme::Loader::new(
                 loader::theme::Resources::new(Vec::new()),
             )),
-            Arc::new(ArcSwap::from_pointee(language::Loader::default())),
+            Arc::new(ArcSwap::from_pointee(languages)),
             Arc::new(Map::new(config.clone(), |c: &Config| &c.editor)),
             handlers,
             trust,
@@ -192,7 +222,20 @@ impl Headless {
                 view::features::workspace_trust::dismiss_request(&mut self.editor, &request);
             }
             EditorEvent::WorkspaceEditConfirmation(request) => {
-                handlers::workspace_edit::prompt(&mut self.editor, &mut self.compositor, request);
+                if self
+                    .editor
+                    .workspace_trust
+                    .language_session_root()
+                    .is_some()
+                {
+                    request.resolve(&mut self.editor, false);
+                } else {
+                    handlers::workspace_edit::prompt(
+                        &mut self.editor,
+                        &mut self.compositor,
+                        request,
+                    );
+                }
             }
             EditorEvent::ReloadConfirmation(request) => {
                 handlers::auto_reload::prompt_reload_modified(&mut self.compositor, request);
@@ -292,6 +335,30 @@ mod tests {
         let mut config = Config::default();
         config.editor.lsp.enable = false;
         Headless::new(config, Rect::new(0, 0, 80, 24))
+    }
+
+    #[tokio::test]
+    async fn language_workspace_refuses_external_server_launch_and_restart() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(root.join(".mitos"))?;
+        std::fs::write(root.join(".mitos/languages.toml"), "invalid [toml")?;
+        let outside = directory.path().join("other.c");
+        std::fs::write(&outside, "int main(void) {}\n")?;
+        let mut app =
+            Headless::language_workspace(Config::default(), Rect::new(0, 0, 80, 24), &root)?;
+        let id = app.editor.open(&outside, Action::VerticalSplit)?;
+        let doc = app.editor.document(id).unwrap();
+        assert_eq!(doc.language_name(), Some("c"));
+        assert!(!doc.has_attached_language_servers());
+        let error = app
+            .editor
+            .restart_language_servers(id, &["clangd"])
+            .unwrap_err();
+        assert!(error.to_string().contains("outside the language workspace"));
+        assert!(app.editor.language_servers().next().is_none());
+        assert!(app.close().await.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

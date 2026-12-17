@@ -156,9 +156,7 @@ impl Registry {
     fn start_client(
         &mut self,
         name: String,
-        ls_config: &LanguageConfiguration,
-        doc_path: Option<&std::path::Path>,
-        root_dirs: &[PathBuf],
+        root: &(PathBuf, Option<Url>),
         enable_snippets: bool,
     ) -> Result<Arc<Client>, StartupError> {
         let syn_loader = self.syn_loader.load();
@@ -167,16 +165,7 @@ impl Registry {
             .get(&name)
             .ok_or_else(|| anyhow::anyhow!("Language server '{name}' not defined"))?;
         let id = self.inner.try_insert_with_key(|id| {
-            start_client(
-                id,
-                name,
-                ls_config,
-                config,
-                doc_path,
-                root_dirs,
-                enable_snippets,
-            )
-            .map(|client| {
+            start_client(id, name, config, root, enable_snippets).map(|client| {
                 self.incoming.push(UnboundedReceiverStream::new(client.1));
                 ServerEntry {
                     client: client.0,
@@ -204,8 +193,7 @@ impl Registry {
         &mut self,
         name: &str,
         language_config: &LanguageConfiguration,
-        doc_path: Option<&std::path::Path>,
-        root_dirs: &[PathBuf],
+        root: &(PathBuf, Option<Url>),
         enable_snippets: bool,
     ) -> Option<Result<Arc<Client>>> {
         self.unavailable.retain(|key, _| key.server != name);
@@ -222,13 +210,7 @@ impl Registry {
                 }
             }
         }
-        let client = match self.start_client(
-            name.to_string(),
-            language_config,
-            doc_path,
-            root_dirs,
-            enable_snippets,
-        ) {
+        let client = match self.start_client(name.to_string(), root, enable_snippets) {
             Ok(client) => client,
             Err(StartupError::NoRequiredRootFound) => return None,
             Err(StartupError::Error(err)) => return Some(Err(err)),
@@ -239,12 +221,11 @@ impl Registry {
             .find(|server| server.name == name)
             && let Some(group) = server.alternative_group
         {
-            let (root, _) = language_server_root(language_config, doc_path, root_dirs);
             self.alternative_selections.insert(
                 AlternativeGroup {
                     language: language_config.language_id.clone(),
                     index: group,
-                    root,
+                    root: root.0.clone(),
                 },
                 name.to_owned(),
             );
@@ -309,11 +290,8 @@ impl Registry {
     fn existing_client(
         &self,
         name: &str,
-        language: &LanguageConfiguration,
-        doc_path: Option<&Path>,
-        root_dirs: &[PathBuf],
+        (root, root_uri): &(PathBuf, Option<Url>),
     ) -> Option<Arc<Client>> {
-        let (root, root_uri) = language_server_root(language, doc_path, root_dirs);
         self.instances
             .get(name)?
             .ids()
@@ -327,7 +305,7 @@ impl Registry {
                     return None;
                 }
                 client
-                    .try_add_workspace(&root, root_uri.clone(), index == 0)
+                    .try_add_workspace(root, root_uri.clone(), index == 0)
                     .then(|| client.clone())
             })
     }
@@ -335,11 +313,10 @@ impl Registry {
     pub(crate) fn get(
         &mut self,
         language_config: &LanguageConfiguration,
-        doc_path: Option<&Path>,
-        root_dirs: &[PathBuf],
+        root: &(PathBuf, Option<Url>),
         enable_snippets: bool,
     ) -> impl Iterator<Item = (LanguageServerName, Result<Arc<Client>>)> {
-        let (root_path, _) = language_server_root(language_config, doc_path, root_dirs);
+        let root_path = &root.0;
         let mut result = Vec::new();
         for group in language_config.language_server_groups() {
             let selection_key = group[0].alternative_group.map(|index| AlternativeGroup {
@@ -352,7 +329,7 @@ impl Registry {
             if let Some(key) = &selection_key
                 && let Some(name) = self.alternative_selections.get(key).cloned()
             {
-                let server_key = ServerWorkspace::new(name.as_str(), &root_path);
+                let server_key = ServerWorkspace::new(name.as_str(), root_path);
                 if group.iter().any(|server| server.name == name) {
                     if self.is_stopped(&name)
                         || self.unavailable.get(&server_key) == Some(&UnavailableReason::Exited)
@@ -360,8 +337,7 @@ impl Registry {
                         continue;
                     }
                     if self.unavailable.get(&server_key) != Some(&UnavailableReason::StartupFailed)
-                        && let Some(client) =
-                            self.existing_client(&name, language_config, doc_path, root_dirs)
+                        && let Some(client) = self.existing_client(&name, root)
                     {
                         result.push((name, Ok(client)));
                         continue;
@@ -371,7 +347,7 @@ impl Registry {
             }
             for server in group {
                 let name = &server.name;
-                let server_key = ServerWorkspace::new(name.as_str(), &root_path);
+                let server_key = ServerWorkspace::new(name.as_str(), root_path);
                 if self.is_stopped(name)
                     || (selection_key.is_some() && self.unavailable.contains_key(&server_key))
                 {
@@ -379,7 +355,7 @@ impl Registry {
                 }
                 let loader = self.syn_loader.load();
                 if let Some(config) = loader.language_server_configs().get(name) {
-                    match has_required_root(config, &root_path) {
+                    match has_required_root(config, root_path) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
@@ -389,22 +365,14 @@ impl Registry {
                     }
                 }
                 drop(loader);
-                if let Some(client) =
-                    self.existing_client(name, language_config, doc_path, root_dirs)
-                {
+                if let Some(client) = self.existing_client(name, root) {
                     if let Some(key) = selection_key {
                         self.alternative_selections.insert(key, name.clone());
                     }
                     result.push((name.clone(), Ok(client)));
                     break;
                 }
-                match self.start_client(
-                    name.clone(),
-                    language_config,
-                    doc_path,
-                    root_dirs,
-                    enable_snippets,
-                ) {
+                match self.start_client(name.clone(), root, enable_snippets) {
                     Ok(client) => {
                         if let Some(key) = selection_key {
                             self.alternative_selections.insert(key, name.clone());
@@ -444,19 +412,14 @@ impl<T: Into<Error>> From<T> for StartupError {
     }
 }
 
-/// start_client takes both a LanguageConfiguration and a LanguageServerConfiguration to ensure that
-/// it is only called when it makes sense.
 fn start_client(
     id: LanguageServerId,
     name: String,
-    config: &LanguageConfiguration,
     ls_config: &LanguageServerConfiguration,
-    doc_path: Option<&std::path::Path>,
-    root_dirs: &[PathBuf],
+    (root_path, root_uri): &(PathBuf, Option<Url>),
     enable_snippets: bool,
 ) -> Result<NewClient, StartupError> {
-    let (root_path, root_uri) = language_server_root(config, doc_path, root_dirs);
-    if !has_required_root(ls_config, &root_path)? {
+    if !has_required_root(ls_config, root_path)? {
         log::warn!("The lsp {name:?} did not match its required-root-patterns at {root_path:?}");
         return Err(StartupError::NoRequiredRootFound);
     }
@@ -466,8 +429,8 @@ fn start_client(
         &ls_config.args,
         ls_config.config.clone(),
         &ls_config.environment,
-        root_path,
-        root_uri,
+        root_path.clone(),
+        root_uri.clone(),
         id,
         name,
         ls_config.timeout,
@@ -492,6 +455,20 @@ fn start_client(
     });
 
     Ok(NewClient(client, incoming))
+}
+
+/// Embedded sessions have an explicit workspace, unrelated to the process cwd.
+/// Resolve once for selection, process startup, workspace folders and fallback.
+pub(crate) fn editor_server_root(
+    trust: &workspace::WorkspaceTrust,
+    config: &LanguageConfiguration,
+    doc_path: Option<&Path>,
+    root_dirs: &[PathBuf],
+) -> (PathBuf, Option<Url>) {
+    if let Some(root) = trust.language_session_root() {
+        return (root.to_owned(), Url::from_file_path(root).ok());
+    }
+    language_server_root(config, doc_path, root_dirs)
 }
 
 /// Resolve the root used for server startup and applicability checks.

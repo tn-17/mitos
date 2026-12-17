@@ -5,5 +5,5 @@ pub(crate) use capabilities::document_selector_method;
 pub use capabilities::supports_feature;
 pub mod edits;
 mod registry;
-pub(crate) use registry::Registry;
+pub(crate) use registry::{editor_server_root, Registry};
 pub use registry::{has_required_root, language_server_root};
