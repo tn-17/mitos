@@ -24,6 +24,14 @@ use view::Editor;
 
 pub use ui_core::input::Event;
 
+/// A ranked option borrowed from the active menu. IDs survive selection and
+/// documentation resolution, but expire when the options are rescored.
+pub struct CompletionRow<'a> {
+    pub id: u64,
+    pub item: &'a view::features::completion::CompletionItem,
+    pub selected: bool,
+}
+
 /// Terminal input continuations belong to their application, not the shared editor.
 #[derive(Default)]
 pub struct InteractionState {
@@ -392,12 +400,20 @@ impl Compositor {
         self.completion().is_some()
     }
 
-    /// Ranked labels and selection flags, centered on the current choice.
-    /// A newly opened menu has no selection and starts at the first match.
-    pub fn completion_items(&self, limit: usize) -> Vec<(String, bool)> {
+    /// Ranked options centered on the current choice, initially unselected.
+    pub fn completion_items(&self, limit: usize) -> impl Iterator<Item = CompletionRow<'_>> {
         self.completion()
-            .map(|completion| completion.items(limit))
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(move |completion| completion.items(limit))
+    }
+
+    /// Highlight a host-rendered option without replaying intervening keys.
+    pub fn select_completion(&mut self, editor: &mut Editor, id: u64) -> bool {
+        view::features::completion::is_active(editor)
+            && self
+                .find::<crate::ui::EditorView>()
+                .and_then(|view| view.completion.as_mut())
+                .is_some_and(|completion| completion.select(editor, id))
     }
 
     pub fn has_component<T: Any>(&self) -> bool {

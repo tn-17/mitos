@@ -61,7 +61,6 @@ impl Headless {
         let languages =
             language::loader::default_lang_loader(loader::syntax::Resources::new(Vec::new()));
         config.editor.lsp.enable = true;
-        config.editor.lsp.signature_help.auto_trigger = false;
         config.editor.lsp.code_lenses.enable = false;
         config.editor.lsp.inlay_hints.enable = false;
         config.editor.lsp.document_highlight.auto_trigger = false;

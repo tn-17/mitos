@@ -148,17 +148,14 @@ pub(crate) fn actions(editor: &Editor, target: Arc<SelectionRequest>) -> Vec<act
     .filter(|(_, choice)| conflict.resolution(*choice).is_some())
     .map(|(title, choice)| {
         let target = target.clone();
-        action::Action::new(title, 100, move |editor| {
-            if !target
-                .get(editor)
-                .is_some_and(|(view, _)| editor.tree.focus() == view.id)
-            {
-                editor.set_error(|| "Conflict action is no longer current");
-                return;
-            }
-            if let Err(error) = resolve(editor, Some(choice)) {
-                editor.set_error(|| error.to_string());
-            }
+        action::Action::local(title, 100, move |editor| {
+            ensure!(
+                target
+                    .get(editor)
+                    .is_some_and(|(view, _)| editor.tree.focus() == view.id),
+                "Conflict action is no longer current"
+            );
+            resolve(editor, Some(choice))
         })
     })
     .collect()

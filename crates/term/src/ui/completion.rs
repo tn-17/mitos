@@ -1,5 +1,4 @@
-use crate::compositor::DrawContext;
-use crate::compositor::{Component, Context, Event, EventResult};
+use crate::compositor::{CompletionRow, Component, Context, DrawContext, Event, EventResult};
 use crate::ui::{icon_span, menu, panel, Markdown, Menu, Popup, PromptEvent};
 use editor_core::chars;
 use fuzzy::{MatchKind, Matcher};
@@ -19,6 +18,7 @@ use view::features::signature_help::SignatureHelpInvoked;
 use view::{graphics::Rect, Editor};
 
 use std::cmp::Reverse;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
 pub struct CompletionData {
@@ -165,6 +165,7 @@ pub struct Completion {
     popup: Popup<Menu<CompletionItem>>,
     filter: String,
     matcher: Matcher,
+    first_id: u64,
     // Documentation resolution follows the highlighted menu item.
     resolve_handler: ResolveHandler,
 }
@@ -239,6 +240,7 @@ impl Completion {
             // and avoid allocation during matching
             filter: String::from(fragment),
             matcher: Matcher::new(MatchKind::Completion),
+            first_id: 0,
             resolve_handler: ResolveHandler::new(),
         };
 
@@ -294,6 +296,10 @@ impl Completion {
                 i,
             )
         });
+        // A delayed pointer event must not select a different item after
+        // typing, provider updates, or replacement of the entire menu.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        self.first_id = NEXT_ID.fetch_add(matches.len() as u64, Ordering::Relaxed);
     }
 
     /// Appends (`c: Some(c)`) or removes (`c: None`) a character to/from the filter
@@ -334,12 +340,30 @@ impl Completion {
         self.resolve_selection(editor);
     }
 
-    pub(crate) fn items(&self, limit: usize) -> Vec<(String, bool)> {
+    pub(crate) fn items(&self, limit: usize) -> impl Iterator<Item = CompletionRow<'_>> {
         self.popup
             .contents()
             .centered_items(limit)
-            .map(|(item, selected)| (completion_label(item).to_owned(), selected))
-            .collect()
+            .map(|(rank, item, selected)| CompletionRow {
+                id: self.first_id + rank as u64,
+                item,
+                selected,
+            })
+    }
+
+    pub(crate) fn select(&mut self, editor: &mut Editor, id: u64) -> bool {
+        let menu = self.popup.contents_mut();
+        let Some(rank) = id.checked_sub(self.first_id) else {
+            return false;
+        };
+        if rank >= menu.len() as u64 {
+            return false;
+        }
+        if menu.select_rank(rank as usize) {
+            menu.notify_selection(editor);
+            self.resolve_selection(editor);
+        }
+        true
     }
 
     fn resolve_selection(&mut self, editor: &mut Editor) {

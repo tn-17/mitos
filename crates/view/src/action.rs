@@ -28,7 +28,13 @@ pub struct Action {
     llm_generated: bool,
     /// Sort key; higher priority actions are shown first. See `lsp_code_action_priority`.
     pub priority: u8,
-    action: Box<dyn Fn(&mut Editor) + Send + Sync + 'static>,
+    pub(crate) kind: ActionKind,
+}
+
+pub(crate) enum ActionKind {
+    Custom(Box<dyn Fn(&mut Editor) + Send + Sync>),
+    Local(Box<dyn Fn(&mut Editor) -> anyhow::Result<()> + Send + Sync>),
+    Lsp(LspActionContext, LanguageServerId, Vec<lsp::CodeAction>),
 }
 
 impl fmt::Debug for Action {
@@ -51,7 +57,22 @@ impl Action {
             tooltip: None,
             llm_generated: false,
             priority,
-            action: Box::new(action),
+            kind: ActionKind::Custom(Box::new(action)),
+        }
+    }
+
+    /// Only for synchronous in-memory operations, never commands or persistent writes.
+    pub(crate) fn local(
+        title: impl Into<Cow<'static, str>>,
+        priority: u8,
+        action: impl Fn(&mut Editor) -> anyhow::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            tooltip: None,
+            llm_generated: false,
+            priority,
+            kind: ActionKind::Local(Box::new(action)),
         }
     }
 
@@ -74,7 +95,25 @@ impl Action {
     }
 
     pub fn execute(&self, editor: &mut Editor) {
-        (self.action)(editor);
+        match &self.kind {
+            ActionKind::Custom(run) => run(editor),
+            ActionKind::Local(run) => {
+                if let Err(error) = run(editor) {
+                    editor.set_error(|| error.to_string());
+                }
+            }
+            ActionKind::Lsp(context, server_id, actions) => {
+                if !context.is_current(editor, *server_id) {
+                    editor.set_error(|| "Code action is no longer current");
+                    return;
+                }
+                if let [action] = actions.as_slice() {
+                    execute_single(editor, context, *server_id, action);
+                } else {
+                    execute_batch(editor, context, *server_id, actions);
+                }
+            }
+        }
     }
 
     /// Resolve all occurrences against the same snapshot before applying any edits.
@@ -97,57 +136,13 @@ impl Action {
             .map(|a| lsp_code_action_priority(&CodeActionOrCommand::CodeAction(a.clone())))
             .max()
             .unwrap();
-        Self::new(title, priority, move |editor| {
-            if !context.is_current(editor, server_id) {
-                editor.set_error(|| "Code action is no longer current");
-                return;
-            }
-            let server = editor.language_server_by_id(server_id).unwrap();
-            let requests: Vec<_> = actions
-                .iter()
-                .map(|action| {
-                    let resolve = (action.edit.is_none() || action.command.is_none())
-                        .then(|| server.resolve_code_action(action))
-                        .flatten();
-                    let action = action.clone();
-                    async move {
-                        match resolve {
-                            Some(resolve) => resolve.await,
-                            None => Ok(action),
-                        }
-                    }
-                })
-                .collect();
-            let callbacks = editor.handlers.callbacks.clone();
-            let context = context.clone();
-            tokio::spawn(async move {
-                let result = futures_util::future::try_join_all(requests).await;
-                callbacks.send(move |editor| {
-                    if !context.is_current(editor, server_id) {
-                        editor.set_error(|| "Code action is no longer current");
-                        return;
-                    }
-                    let result = result.map_err(anyhow::Error::from).and_then(|actions| {
-                        let mut edits = Vec::new();
-                        for action in actions {
-                            anyhow::ensure!(action.disabled.is_none(), "Code action is no longer available");
-                            anyhow::ensure!(action.command.is_none(), "Command-based code actions cannot be applied across selections");
-                            if let Some(edit) = action.edit {
-                                edits.push(edit);
-                            }
-                        }
-                        Ok(edits)
-                    });
-                    match result {
-                        Ok(edits) => editor.request_code_action_edits(server_id, edits, Some(context), |editor, result| {
-                            if let Err(error) = result { editor.set_error(|| format!("Failed to apply code actions: {error}")); }
-                        }),
-                        Err(error) => editor.set_error(|| format!("Failed to apply code actions: {error}")),
-                    }
-                }).await;
-            });
-        })
-        .with_lsp_details(None, llm_generated)
+        Self {
+            title: title.into(),
+            tooltip: None,
+            llm_generated,
+            priority,
+            kind: ActionKind::Lsp(context, server_id, actions),
+        }
     }
 
     /// Builds an action bound to the document snapshot used to request it.
@@ -172,56 +167,135 @@ impl Action {
             ),
         };
 
-        Self::new(title, priority, move |editor| {
-            if !context.is_current(editor, server_id) {
-                editor.set_error(|| "Code action is no longer current");
-                return;
-            }
-            let server = editor.language_server_by_id(server_id).unwrap();
-            match &action {
-                lsp::CodeActionOrCommand::Command(command) => {
-                    editor.execute_lsp_command(command.clone(), server_id);
+        match action {
+            CodeActionOrCommand::Command(command) => Self::new(title, priority, move |editor| {
+                if !context.is_current(editor, server_id) {
+                    editor.set_error(|| "Code action is no longer current");
+                    return;
                 }
-                lsp::CodeActionOrCommand::CodeAction(action) => {
-                    if action.disabled.is_some() {
-                        return;
-                    }
-                    // Resolve only when supported and a lazily supplied field is missing.
-                    let resolve = (action.edit.is_none() || action.command.is_none())
-                        .then(|| server.resolve_code_action(action))
-                        .flatten();
-                    if let Some(resolve) = resolve {
-                        let callbacks = editor.handlers.callbacks.clone();
-                        let context = context.clone();
-                        tokio::spawn(async move {
-                            let result = resolve.await;
-                            callbacks
-                                .send(move |editor| {
-                                    // The reply may have waited in the frontend queue while the
-                                    // document changed, closed, or detached from this server.
-                                    if !context.is_current(editor, server_id) {
-                                        editor.set_error(|| "Code action is no longer current");
-                                        return;
-                                    }
-                                    match result {
-                                        Ok(action) => {
-                                            apply_lsp_action(editor, server_id, &action, context)
-                                        }
-                                        Err(err) => editor.set_error(|| {
-                                            format!("Failed to resolve code action: {err}")
-                                        }),
-                                    }
-                                })
-                                .await;
-                        });
-                    } else {
-                        apply_lsp_action(editor, server_id, action, context.clone());
-                    }
-                }
-            }
-        })
-        .with_lsp_details(tooltip, llm_generated)
+                editor.execute_lsp_command(command.clone(), server_id);
+            })
+            .with_lsp_details(tooltip, llm_generated),
+            CodeActionOrCommand::CodeAction(action) => Self {
+                title: title.into(),
+                tooltip,
+                llm_generated,
+                priority,
+                kind: ActionKind::Lsp(context, server_id, vec![action]),
+            },
+        }
     }
+}
+
+fn execute_single(
+    editor: &mut Editor,
+    context: &LspActionContext,
+    server_id: LanguageServerId,
+    action: &lsp::CodeAction,
+) {
+    if action.disabled.is_some() {
+        return;
+    }
+    let server = editor.language_server_by_id(server_id).unwrap();
+    let resolve = (action.edit.is_none() || action.command.is_none())
+        .then(|| server.resolve_code_action(action))
+        .flatten();
+    let context = context.clone();
+    let Some(resolve) = resolve else {
+        apply_lsp_action(editor, server_id, action, context);
+        return;
+    };
+    let callbacks = editor.handlers.callbacks.clone();
+    tokio::spawn(async move {
+        let result = resolve.await;
+        callbacks
+            .send(move |editor| {
+                if !context.is_current(editor, server_id) {
+                    editor.set_error(|| "Code action is no longer current");
+                    return;
+                }
+                match result {
+                    Ok(action) => apply_lsp_action(editor, server_id, &action, context),
+                    Err(err) => {
+                        editor.set_error(|| format!("Failed to resolve code action: {err}"))
+                    }
+                }
+            })
+            .await;
+    });
+}
+
+pub(crate) fn resolve_actions(
+    server: &lsp_client::Client,
+    actions: &[lsp::CodeAction],
+) -> impl Future<Output = Result<Vec<lsp::CodeAction>, lsp_client::Error>> + use<> {
+    use futures_util::future::{ready, try_join_all, Either};
+
+    try_join_all(actions.iter().map(|action| {
+        match (action.edit.is_none() || action.command.is_none())
+            .then(|| server.resolve_code_action(action))
+            .flatten()
+        {
+            Some(resolve) => Either::Left(resolve),
+            None => Either::Right(ready(Ok(action.clone()))),
+        }
+    }))
+}
+
+fn execute_batch(
+    editor: &mut Editor,
+    context: &LspActionContext,
+    server_id: LanguageServerId,
+    actions: &[lsp::CodeAction],
+) {
+    let server = editor.language_server_by_id(server_id).unwrap();
+    let requests = resolve_actions(server, actions);
+    let callbacks = editor.handlers.callbacks.clone();
+    let context = context.clone();
+    tokio::spawn(async move {
+        let result = requests.await;
+        callbacks
+            .send(move |editor| {
+                if !context.is_current(editor, server_id) {
+                    editor.set_error(|| "Code action is no longer current");
+                    return;
+                }
+                let result = result.map_err(anyhow::Error::from).and_then(|actions| {
+                    let mut edits = Vec::new();
+                    for action in actions {
+                        anyhow::ensure!(
+                            action.disabled.is_none(),
+                            "Code action is no longer available"
+                        );
+                        anyhow::ensure!(
+                            action.command.is_none(),
+                            "Command-based code actions cannot be applied across selections"
+                        );
+                        if let Some(edit) = action.edit {
+                            edits.push(edit);
+                        }
+                    }
+                    Ok(edits)
+                });
+                match result {
+                    Ok(edits) => editor.request_code_action_edits(
+                        server_id,
+                        edits,
+                        Some(context),
+                        |editor, result| {
+                            if let Err(error) = result {
+                                editor
+                                    .set_error(|| format!("Failed to apply code actions: {error}"));
+                            }
+                        },
+                    ),
+                    Err(error) => {
+                        editor.set_error(|| format!("Failed to apply code actions: {error}"))
+                    }
+                }
+            })
+            .await;
+    });
 }
 
 fn is_llm_generated(action: &lsp::CodeAction) -> bool {

@@ -256,20 +256,21 @@ impl Editor {
                     for suggestion in &suggestions {
                         let suggestion = suggestion.clone();
                         let title = format!("Replace '{word}' with '{suggestion}'");
-                        actions.push(Action::new(
+                        actions.push(Action::local(
                             title,
                             SPELLING_ACTION_PRIORITY,
                             move |editor| {
                                 let Some(doc) = editor.documents.get_mut(&doc_id) else {
-                                    return;
+                                    anyhow::bail!("Spelling action is no longer current");
                                 };
-                                let Some(view) = editor.tree.try_get(view_id) else {
-                                    return;
-                                };
-                                // A file reload or edit may have invalidated the menu's captured range.
-                                if doc.version() != version || view.doc != doc_id {
-                                    return;
-                                }
+                                anyhow::ensure!(
+                                    doc.version() == version
+                                        && editor
+                                            .tree
+                                            .try_get(view_id)
+                                            .is_some_and(|v| v.doc == doc_id),
+                                    "Spelling action is no longer current"
+                                );
                                 let view = editor.tree.get_mut(view_id);
                                 let transaction = Transaction::change(
                                     doc.text(),
@@ -279,14 +280,10 @@ impl Editor {
                                         Some(Tendril::from(&*suggestion)),
                                     )),
                                 );
-                                if let Err(error) =
-                                    crate::editing::apply(doc, &transaction, view_id)
-                                {
-                                    editor.set_error(|| error.to_string());
-                                    return;
-                                }
+                                crate::editing::apply(doc, &transaction, view_id)?;
                                 doc.commit_changes();
                                 view.sync_changes(doc);
+                                Ok(())
                             },
                         ));
                     }
@@ -295,11 +292,12 @@ impl Editor {
                     for (language, _) in &dictionaries {
                         let ignored_language = language.clone();
                         let ignored_word = word.clone();
-                        actions.push(Action::new(
+                        actions.push(Action::local(
                             format!("Ignore '{word}' for this session ({language})"),
                             SPELLING_ACTION_PRIORITY,
                             move |editor| {
-                                editor.ignore_spelling_word(&ignored_language, &ignored_word)
+                                editor.ignore_spelling_word(&ignored_language, &ignored_word);
+                                Ok(())
                             },
                         ));
                         let ignored_language = language.clone();

@@ -23,6 +23,73 @@ fn create_file(uri: Url) -> lsp::DocumentChangeOperation {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn embedded_edits_validate_the_entire_batch_and_never_save() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new("abc\n")?;
+    let root = fixture.dir.path();
+    let other = root.join("other.words");
+    std::fs::write(&other, "xyz\n")?;
+    let doc = current_ref!(fixture.editor).1;
+    let uri = doc.url().unwrap();
+    let version = doc.version();
+    let change = |uri, version, text| lsp::WorkspaceEdit {
+        document_changes: Some(lsp::DocumentChanges::Edits(vec![text_edit(
+            uri, version, text,
+        )])),
+        ..Default::default()
+    };
+    let first = change(uri.clone(), Some(version), "first ");
+    let outside = tempfile::NamedTempFile::new()?;
+    let created = root.join("new");
+    let mut rejected = vec![
+        change(
+            Url::from_file_path(outside.path()).unwrap(),
+            None,
+            "outside",
+        ),
+        change(uri, Some(version + 1), "stale"),
+        lsp::WorkspaceEdit {
+            document_changes: Some(lsp::DocumentChanges::Operations(vec![create_file(
+                Url::from_file_path(&created).unwrap(),
+            )])),
+            ..Default::default()
+        },
+    ];
+    #[cfg(unix)]
+    {
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(outside.path(), &alias)?;
+        rejected.push(change(Url::from_file_path(alias).unwrap(), None, "escaped"));
+    }
+    for edit in rejected {
+        assert!(fixture
+            .editor
+            .apply_workspace_edit_in_root(OffsetEncoding::Utf16, vec![first.clone(), edit], root)
+            .is_err());
+        assert_eq!(current_ref!(fixture.editor).1.text(), "abc\n");
+        assert!(!created.exists());
+        assert!(fixture.editor.document_by_path(outside.path()).is_none());
+    }
+    fixture.editor.apply_workspace_edit_in_root(
+        OffsetEncoding::Utf16,
+        vec![
+            first,
+            change(Url::from_file_path(&other).unwrap(), None, "other "),
+        ],
+        root,
+    )?;
+    assert_eq!(current_ref!(fixture.editor).1.text(), "first abc\n");
+    assert_eq!(
+        fixture.editor.document_by_path(&other).unwrap().text(),
+        "other xyz\n"
+    );
+    assert_eq!(std::fs::read_to_string(&other)?, "xyz\n");
+    let (view, doc) = current!(fixture.editor);
+    assert!(view::editing::undo(doc, view.id));
+    assert_eq!(doc.text(), "abc\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stale_workspace_edits_preserve_the_rejection_and_pending_undo_group() -> anyhow::Result<()>
 {
     let mut fixture = Fixture::new("abc\n")?;

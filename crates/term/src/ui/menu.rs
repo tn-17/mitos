@@ -229,7 +229,7 @@ impl<T: Item> Menu<T> {
     }
 
     /// A host-sized window in ranked order, independent of terminal scrolling.
-    pub(super) fn centered_items(&self, limit: usize) -> impl Iterator<Item = (&T, bool)> {
+    pub(super) fn centered_items(&self, limit: usize) -> impl Iterator<Item = (usize, &T, bool)> {
         let count = limit.min(self.matches.len());
         let start = self
             .cursor
@@ -240,11 +240,23 @@ impl<T: Item> Menu<T> {
             .iter()
             .enumerate()
             .map(move |(offset, &(index, _))| {
+                let rank = start + offset;
                 (
+                    rank,
                     &self.options[index as usize],
-                    self.cursor == Some(start + offset),
+                    self.cursor == Some(rank),
                 )
             })
+    }
+
+    pub(super) fn select_rank(&mut self, rank: usize) -> bool {
+        self.keys.clear();
+        if self.cursor == Some(rank) {
+            return false;
+        }
+        self.cursor = Some(rank);
+        self.adjust_scroll();
+        true
     }
 
     pub fn selection(&self) -> Option<&T> {

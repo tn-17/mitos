@@ -1,14 +1,15 @@
 //! Interactive code-action gathering shared by editor frontends.
 
-use std::sync::Arc;
+use std::{future::Future, path::Path, sync::Arc};
 
+use anyhow::{ensure, Context as _};
 use event::{cancelable_future, register_hook};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use lsp_client::lsp::{self, CodeActionOrCommand};
 
 use super::request::SelectionRequest;
 use crate::{
-    action::{code_actions_for_range, Action, LspActionContext},
+    action::{code_actions_for_range, resolve_actions, Action, ActionKind, LspActionContext},
     callbacks::EditorCallbackSender,
     document::Mode,
     events::{
@@ -60,6 +61,142 @@ pub struct CodeActionsUpdate {
 impl CodeActionsUpdate {
     pub fn into_actions(self, editor: &Editor) -> Option<Vec<Action>> {
         self.context.is_current(editor).then_some(self.actions)
+    }
+
+    /// Only actions that can run in memory without commands or persistent writes.
+    /// The original selection stays bound through acceptance and lazy resolution.
+    pub fn into_text_actions(
+        self,
+        editor: &Editor,
+    ) -> Option<impl Iterator<Item = TextAction> + '_> {
+        if !self.context.is_current(editor) {
+            return None;
+        }
+        let context = Arc::new(self.context);
+        let actions = self
+            .actions
+            .into_iter()
+            .filter(move |action| match &action.kind {
+                ActionKind::Custom(_) => false,
+                ActionKind::Local(_) => true,
+                ActionKind::Lsp(origin, id, items) => {
+                    let Some(server) = provider(editor, origin, *id) else {
+                        return false;
+                    };
+                    let lazy = matches!(
+                        server.capabilities().code_action_provider,
+                        Some(lsp::CodeActionProviderCapability::Options(
+                            lsp::CodeActionOptions {
+                                resolve_provider: Some(true),
+                                ..
+                            }
+                        ))
+                    );
+                    items.iter().all(|item| {
+                        item.disabled.is_none()
+                            && item.command.is_none()
+                            && item.edit.as_ref().map_or(lazy, |edit| {
+                                crate::workspace_edit::validate_text_edit(edit).is_ok()
+                            })
+                    })
+                }
+            });
+        Some(actions.map(move |action| TextAction {
+            context: context.clone(),
+            action: Arc::new(action),
+        }))
+    }
+}
+
+fn provider<'a>(
+    editor: &'a Editor,
+    origin: &LspActionContext,
+    id: lsp_client::LanguageServerId,
+) -> Option<&'a lsp_client::Client> {
+    if !editor.config().lsp.enable || !origin.is_current(editor, id) {
+        return None;
+    }
+    let (_, doc) = crate::current_ref!(editor);
+    doc.language_servers_with_feature(language_config::LanguageServerFeature::CodeAction)
+        .find(|server| server.id() == id)
+        .and_then(|_| editor.language_server_by_id(id))
+}
+
+const STALE: &str = "Code action is no longer current";
+
+#[derive(Clone)]
+pub struct TextAction {
+    context: Arc<Context>,
+    action: Arc<Action>,
+}
+
+impl std::fmt::Debug for TextAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.action.fmt(f)
+    }
+}
+
+impl TextAction {
+    pub fn title(&self) -> &str {
+        self.action.title()
+    }
+
+    pub fn is_llm_generated(&self) -> bool {
+        self.action.is_llm_generated()
+    }
+
+    /// Dropping the returned future cancels resolution; no callback escapes the frontend.
+    pub fn resolve(
+        &self,
+        editor: &Editor,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<ResolvedTextAction>> + Send + use<>>
+    {
+        ensure!(self.context.is_current(editor), STALE);
+        let request = match &self.action.kind {
+            ActionKind::Lsp(origin, id, items) => {
+                let server = provider(editor, origin, *id).context(STALE)?;
+                Some(resolve_actions(server, items))
+            }
+            ActionKind::Local(_) => None,
+            ActionKind::Custom(_) => unreachable!(),
+        };
+        let action = self.clone();
+        Ok(async move {
+            let mut edits = Vec::new();
+            if let Some(request) = request {
+                for item in request.await.context("Failed to resolve code action")? {
+                    ensure!(
+                        item.disabled.is_none(),
+                        "Code action is no longer available"
+                    );
+                    ensure!(
+                        item.command.is_none(),
+                        "Code action requires command execution"
+                    );
+                    edits.push(item.edit.context("Code action supplied no edit")?);
+                }
+            }
+            Ok(ResolvedTextAction { action, edits })
+        })
+    }
+}
+
+pub struct ResolvedTextAction {
+    action: TextAction,
+    edits: Vec<lsp::WorkspaceEdit>,
+}
+
+impl ResolvedTextAction {
+    pub fn apply(self, editor: &mut Editor, root: &Path) -> anyhow::Result<()> {
+        ensure!(self.action.context.is_current(editor), STALE);
+        match &self.action.action.kind {
+            ActionKind::Local(run) => run(editor),
+            ActionKind::Lsp(origin, id, _) => {
+                let server = provider(editor, origin, *id).context(STALE)?;
+                editor.apply_workspace_edit_in_root(server.offset_encoding(), self.edits, root)
+            }
+            ActionKind::Custom(_) => unreachable!(),
+        }
     }
 }
 

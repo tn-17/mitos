@@ -8,7 +8,7 @@ pub mod confirmation;
 mod snippet;
 
 use lsp_client::UriExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use editor_core::movement::Direction;
 use lsp_client::{lsp, OffsetEncoding};
@@ -76,6 +76,21 @@ fn changes(edit: &lsp::WorkspaceEdit) -> Box<dyn Iterator<Item = Change<'_>> + '
     }
 }
 
+/// Only changes that can be applied to buffers without a consent prompt.
+pub(crate) fn validate_text_edit(edit: &lsp::WorkspaceEdit) -> anyhow::Result<()> {
+    confirmation::validate(edit)?;
+    let mut nonempty = false;
+    for change in changes(edit) {
+        nonempty |= match change {
+            Change::Document(document) => !document.edits.is_empty(),
+            Change::Unversioned(_, edits) => !edits.is_empty(),
+            Change::Resource(_) => anyhow::bail!("Workspace edit requires file operations"),
+        };
+    }
+    anyhow::ensure!(nonempty, "Workspace edit contains no text changes");
+    Ok(())
+}
+
 impl Editor {
     /// Merge text-only actions and preflight every target before mutating any buffer.
     /// Each document receives one transaction, keeping all cursor edits in one undo step.
@@ -84,11 +99,70 @@ impl Editor {
         encoding: OffsetEncoding,
         actions: Vec<lsp::WorkspaceEdit>,
     ) -> anyhow::Result<()> {
+        self.apply_text_edits_batch(encoding, actions, None)
+    }
+
+    /// Apply a text-only batch to workspace buffers without writing files. Resolve
+    /// symlinks before loading targets so an alias cannot escape the root or open
+    /// a second buffer for the same file.
+    pub fn apply_workspace_edit_in_root(
+        &mut self,
+        encoding: OffsetEncoding,
+        edits: Vec<lsp::WorkspaceEdit>,
+        root: &Path,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!edits.is_empty(), "No workspace edits");
+        self.apply_text_edits_batch(encoding, edits, Some(&root.canonicalize()?))
+    }
+
+    fn workspace_edit_target(&self, path: &Path, root: &Path) -> anyhow::Result<PathBuf> {
+        let target = match path.canonicalize() {
+            Ok(target) => {
+                anyhow::ensure!(target.is_file(), "Workspace edit target is not a file");
+                target
+            }
+            // An unsaved buffer may have no directory entry. Never accept a
+            // dangling symlink as a missing leaf.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                let (parent, leaf) = path.parent().zip(path.file_name()).ok_or(error)?;
+                let target = parent.canonicalize()?.join(leaf);
+                anyhow::ensure!(
+                    self.document_by_path(&target).is_some(),
+                    "Workspace edit target does not exist: {}",
+                    path.display()
+                );
+                target
+            }
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(
+            target.starts_with(root),
+            "Workspace edit target is outside the workspace: {}",
+            path.display()
+        );
+        Ok(target)
+    }
+
+    fn apply_text_edits_batch(
+        &mut self,
+        encoding: OffsetEncoding,
+        actions: Vec<lsp::WorkspaceEdit>,
+        root: Option<&Path>,
+    ) -> anyhow::Result<()> {
         crate::features::linked_editing::cancel(self);
         let mut documents: Vec<(lsp_client::Url, Option<i32>, Vec<lsp::DocumentTextEdit>)> =
             Vec::new();
         for action in actions {
-            confirmation::validate(&action)?;
+            if root.is_some() {
+                validate_text_edit(&action)?;
+            } else {
+                confirmation::validate(&action)?;
+            }
             let incoming = match action.document_changes {
                 Some(lsp::DocumentChanges::Edits(edits)) => edits,
                 Some(lsp::DocumentChanges::Operations(operations)) => operations
@@ -158,7 +232,11 @@ impl Editor {
                 "Code actions contain conflicting inserts"
             );
             let uri = url.to_editor_uri()?;
-            let id = self.open(uri.as_path().expect("URIs are valid paths"), Action::Load)?;
+            let path = uri.as_path().expect("URIs are valid paths");
+            let target = root
+                .map(|root| self.workspace_edit_target(path, root))
+                .transpose()?;
+            let id = self.open(target.as_deref().unwrap_or(path), Action::Load)?;
             anyhow::ensure!(
                 !prepared.iter().any(|(target, _, _)| *target == id),
                 "Code actions contain aliases for the same document"

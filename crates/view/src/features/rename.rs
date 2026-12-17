@@ -32,6 +32,22 @@ impl RenameContext {
             && self.owner.same_destination(editor.callback_sender())
             && self.snapshot.is_current(editor, self.server)
     }
+
+    fn request(
+        &self,
+        editor: &Editor,
+        name: String,
+    ) -> Result<impl Future<Output = lsp_client::Result<Option<lsp::WorkspaceEdit>>> + use<>> {
+        ensure!(
+            self.is_current(editor),
+            "Rename target is no longer current"
+        );
+        editor
+            .language_server_by_id(self.server)
+            .context("Rename server has stopped")?
+            .rename_symbol(self.identifier.clone(), self.position, name)
+            .context("Language server no longer supports renaming")
+    }
 }
 
 /// Owned preparation; dropping its future cancels transport tracking.
@@ -133,6 +149,27 @@ impl RenameSession {
     }
 }
 
+/// A rename reply for hosts that only permit changes to editor buffers.
+pub struct BufferRenameUpdate {
+    _activity: ActivityGuard,
+    context: RenameContext,
+    result: lsp_client::Result<Option<lsp::WorkspaceEdit>>,
+}
+
+impl BufferRenameUpdate {
+    /// Reject the entire edit before touching any document if it includes file operations.
+    pub fn apply(self, editor: &mut Editor, root: &std::path::Path) -> Result<()> {
+        ensure!(
+            self.context.is_current(editor),
+            "Rename target is no longer current"
+        );
+        let edit = self
+            .result?
+            .context("Language server returned no rename edits")?;
+        editor.apply_workspace_edit_in_root(self.context.encoding, vec![edit], root)
+    }
+}
+
 impl Editor {
     /// Prepare a symbol at an explicit document and view without borrowing the editor while waiting.
     pub fn prepare_rename(&mut self, document: DocumentId, view: ViewId) -> Result<RenameTask> {
@@ -213,19 +250,30 @@ impl Editor {
         })
     }
 
+    /// Request a text-only rename. Dropping the future or reply discards the request
+    /// without scheduling a background edit.
+    pub fn rename_symbol_in_buffers(
+        &mut self,
+        session: RenameSession,
+        name: String,
+    ) -> Result<impl Future<Output = Option<BufferRenameUpdate>> + use<>> {
+        let context = session.context;
+        let future = context.request(self, name)?;
+        let activity = self.start_activity("Renaming", Some(context.document));
+        Ok(async move {
+            let result = cancelable_future(future, &context.cancel).await?;
+            Some(BufferRenameUpdate {
+                _activity: activity,
+                context,
+                result,
+            })
+        })
+    }
+
     /// Submit against the prepared position. Replies validate the original snapshot before editing.
     pub fn rename_symbol(&mut self, session: RenameSession, name: String) -> Result<()> {
         let context = session.context;
-        ensure!(
-            context.is_current(self),
-            "Rename target is no longer current"
-        );
-        let server = self
-            .language_server_by_id(context.server)
-            .context("Rename server has stopped")?;
-        let future = server
-            .rename_symbol(context.identifier.clone(), context.position, name)
-            .context("Language server no longer supports renaming")?;
+        let future = context.request(self, name)?;
         let callbacks = context.owner.clone();
         let mut activity = self.start_cancellable_activity("Renaming", Some(context.document));
         tokio::spawn(async move {
