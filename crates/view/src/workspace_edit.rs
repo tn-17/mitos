@@ -215,40 +215,61 @@ impl Editor {
                 }
             }
         }
-        let mut prepared = Vec::new();
-        for (url, expected, mut edits) in documents {
-            edits.sort_by_key(|edit| {
-                let range = snippet::range(edit);
-                (range.start, range.end)
-            });
-            // Distinct inserts at the same position have no unambiguous ordering
-            // across actions. Equal inserts have already been deduplicated.
-            anyhow::ensure!(
-                !edits.windows(2).any(|pair| {
-                    let left = snippet::range(&pair[0]);
-                    let right = snippet::range(&pair[1]);
-                    left.start == left.end && right.start == right.end && left.start == right.start
-                }),
-                "Code actions contain conflicting inserts"
-            );
-            let uri = url.to_editor_uri()?;
-            let path = uri.as_path().expect("URIs are valid paths");
-            let target = root
-                .map(|root| self.workspace_edit_target(path, root))
-                .transpose()?;
-            let id = self.open(target.as_deref().unwrap_or(path), Action::Load)?;
-            anyhow::ensure!(
-                !prepared.iter().any(|(target, _, _)| *target == id),
-                "Code actions contain aliases for the same document"
-            );
-            let doc = self.document(id).unwrap();
-            anyhow::ensure!(
-                expected.is_none_or(|version| version == doc.version()),
-                "Code action is no longer current"
-            );
-            let edit = snippet::prepare(self, doc, edits, encoding)?;
-            doc.validate_changes(edit.transaction.changes())?;
-            prepared.push((id, doc.version(), edit));
+        let mut loaded = Vec::new();
+        let mut prepared = Vec::with_capacity(documents.len());
+        let preflight = (|| -> anyhow::Result<()> {
+            for (url, expected, mut edits) in documents {
+                edits.sort_by_key(|edit| {
+                    let range = snippet::range(edit);
+                    (range.start, range.end)
+                });
+                // Distinct inserts at the same position have no unambiguous ordering
+                // across actions. Equal inserts have already been deduplicated.
+                anyhow::ensure!(
+                    !edits.windows(2).any(|pair| {
+                        let left = snippet::range(&pair[0]);
+                        let right = snippet::range(&pair[1]);
+                        left.start == left.end
+                            && right.start == right.end
+                            && left.start == right.start
+                    }),
+                    "Code actions contain conflicting inserts"
+                );
+                let uri = url.to_editor_uri()?;
+                let path = uri.as_path().expect("URIs are valid paths");
+                let target = root
+                    .map(|root| self.workspace_edit_target(path, root))
+                    .transpose()?;
+                let path = target.as_deref().unwrap_or(path);
+                let newly_loaded = root.is_some() && self.document_by_path(path).is_none();
+                let id = self.open(path, Action::Load)?;
+                if newly_loaded {
+                    loaded.push(id);
+                }
+                anyhow::ensure!(
+                    !prepared.iter().any(|(target, _, _)| *target == id),
+                    "Code actions contain aliases for the same document"
+                );
+                let doc = self.document(id).unwrap();
+                anyhow::ensure!(
+                    expected.is_none_or(|version| version == doc.version()),
+                    "Code action is no longer current"
+                );
+                let edit = snippet::prepare(self, doc, edits, encoding)?;
+                doc.validate_changes(edit.transaction.changes())?;
+                prepared.push((id, doc.version(), edit));
+            }
+            Ok(())
+        })();
+        if let Err(error) = preflight {
+            // These buffers were loaded only to validate this request. Never
+            // close a pre-existing buffer or roll back after mutations start.
+            for id in loaded {
+                if self.close_document(id, false).is_err() {
+                    log::warn!("Could not unload workspace edit target {id:?}");
+                }
+            }
+            return Err(error);
         }
         for (id, version, edit) in prepared {
             self.apply_prepared_text_edits(id, version, edit)?;

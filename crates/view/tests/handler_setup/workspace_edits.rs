@@ -90,6 +90,43 @@ async fn embedded_edits_validate_the_entire_batch_and_never_save() -> anyhow::Re
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stale_embedded_edit_unloads_both_new_targets() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new("abc\n")?;
+    let root = fixture.dir.path();
+    let first = root.join("first.words");
+    let second = root.join("second.words");
+    std::fs::write(&first, "first\n")?;
+    std::fs::write(&second, "second\n")?;
+    let active = current_ref!(fixture.editor).1;
+    let active_url = active.url().unwrap();
+    let version = active.version();
+    let edit = lsp::WorkspaceEdit {
+        document_changes: Some(lsp::DocumentChanges::Edits(vec![
+            text_edit(Url::from_file_path(&first).unwrap(), None, "valid "),
+            text_edit(
+                Url::from_file_path(&second).unwrap(),
+                Some(version + 1),
+                "stale ",
+            ),
+        ])),
+        ..Default::default()
+    };
+
+    let error = fixture
+        .editor
+        .apply_workspace_edit_in_root(OffsetEncoding::Utf16, vec![edit], root)
+        .unwrap_err();
+    assert!(error.to_string().contains("no longer current"));
+    assert!(fixture.editor.document_by_path(&first).is_none());
+    assert!(fixture.editor.document_by_path(&second).is_none());
+    let active = current_ref!(fixture.editor).1;
+    assert_eq!(active.url().unwrap(), active_url);
+    assert_eq!(active.version(), version);
+    assert_eq!(active.text(), "abc\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stale_workspace_edits_preserve_the_rejection_and_pending_undo_group() -> anyhow::Result<()>
 {
     let mut fixture = Fixture::new("abc\n")?;
