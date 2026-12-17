@@ -103,6 +103,10 @@ pub struct PromptSnapshot<'a> {
     pub text: &'a str,
     /// UTF-8 byte offset within `text`.
     pub cursor: usize,
+    /// Replacement ranges and display spans in completion order.
+    pub completions: &'a [Completion],
+    /// Index of the candidate currently inserted into the input.
+    pub selection: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -328,6 +332,8 @@ impl Prompt {
             label: self.label(),
             text: self.line(),
             cursor: self.position(),
+            completions: &self.completion,
+            selection: self.selection,
         }
     }
 

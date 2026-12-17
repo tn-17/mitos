@@ -348,14 +348,20 @@ impl Document {
         // we clone and move text + path into the future so that we asynchronously save the current
         // state without blocking any further edits.
         let snapshot = self.snapshot();
-        let create_new = self.file.missing_on_open && path.is_none() && !force;
-
-        let path = match path {
-            Some(path) => stdx::path::canonicalize(path),
-            None => self
-                .path()
-                .ok_or_else(|| anyhow!("Can't save with no path set!"))?
-                .to_owned(),
+        let (path, create_new) = match path {
+            Some(path) => {
+                // A save-as has its own baseline. If the destination is absent at
+                // submission, a concurrent creator must win even on coarse timestamps.
+                let path = stdx::path::canonicalize(path);
+                let create_new = !force && !path.try_exists()?;
+                (path, create_new)
+            }
+            None => (
+                self.path()
+                    .ok_or_else(|| anyhow!("Can't save with no path set!"))?
+                    .to_owned(),
+                self.file.missing_on_open && !force,
+            ),
         };
 
         let identifier = self.path().map(|_| self.identifier());

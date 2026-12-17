@@ -29,7 +29,15 @@ macro_rules! static_commands {
             $( Self::$name, )*
         ];
 
-        pub(super) fn static_command_alias(name: &str) -> Option<Self> {
+        /// Alternate names used by keymaps, command completion and host palettes.
+        pub fn static_aliases(&self) -> &'static [&'static str] {
+            match self.name() {
+                $($(stringify!($name) => &[$($alias),+],)?)*
+                _ => &[],
+            }
+        }
+
+        pub fn static_command_alias(name: &str) -> Option<Self> {
             match name {
                 $( $( $($alias)|+ => Some(Self::$name), )? )*
                 _ => None,

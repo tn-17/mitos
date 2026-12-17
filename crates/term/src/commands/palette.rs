@@ -22,6 +22,7 @@ pub(super) fn command_palette_name<'a>(
     data: &CommandPaletteData,
 ) -> Cell<'a> {
     let name: Cow<'a, str> = match item {
+        MappableCommand::Host { name, .. } => name.as_str().into(),
         MappableCommand::Typable { name, .. } => {
             let aliases = catalog::TYPABLE_COMMAND_MAP
                 .get(name.as_str())

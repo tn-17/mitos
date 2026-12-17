@@ -202,6 +202,7 @@ pub struct Compositor {
     prompt_sessions: PromptSessions,
     layers: Vec<Box<dyn Component>>,
     area: Rect,
+    auxiliary_deadline: Option<tokio::time::Instant>,
 
     pub(crate) last_picker: Option<Box<dyn Component>>,
     pub(crate) full_redraw: bool,
@@ -232,6 +233,7 @@ impl Compositor {
             layers: Vec::new(),
             prompt_sessions: PromptSessions::default(),
             area,
+            auxiliary_deadline: None,
             last_picker: None,
             full_redraw: false,
         }
@@ -363,12 +365,85 @@ impl Compositor {
         }
     }
 
+    /// The host paints the document (including completion) and standalone prompts.
+    /// A prompt embedded in a picker remains part of that picker.
+    fn auxiliary(layer: &dyn Component) -> bool {
+        let component = layer as &dyn Any;
+        !component.is::<crate::ui::EditorView>() && !component.is::<Prompt>()
+    }
+
+    /// Passive overlays must not bypass the host's normal keyboard bindings.
+    pub fn auxiliary_focused(&self) -> bool {
+        self.layers
+            .iter()
+            .rev()
+            .find(|layer| layer.owns_cursor())
+            .is_some_and(|layer| Self::auxiliary(layer.as_ref()))
+    }
+
+    pub(crate) fn update_prompts(&mut self, cx: &mut Context) {
+        for layer in &mut self.layers {
+            if (layer.as_ref() as &dyn Any).is::<Prompt>() {
+                layer.update(self.area, cx);
+            }
+        }
+    }
+
+    pub(crate) async fn wait_for_auxiliary_frame(&mut self) {
+        match self.auxiliary_deadline {
+            Some(deadline) => {
+                tokio::time::sleep_until(deadline).await;
+                self.auxiliary_deadline = None;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn render_auxiliary(&mut self, cx: &mut Context) -> Option<(Surface, Cursor)> {
+        self.auxiliary_deadline = None;
+        let area = self.area;
+        if area.is_empty()
+            || !self
+                .layers
+                .iter()
+                .any(|layer| Self::auxiliary(layer.as_ref()))
+        {
+            return None;
+        }
+        for layer in &mut self.layers {
+            if Self::auxiliary(layer.as_ref()) {
+                layer.update(area, cx);
+            }
+        }
+        let mut surface = Surface::empty(area);
+        let mut draw = cx.draw_context();
+        let cursor = self.render_where(area, &mut surface, &mut draw, Self::auxiliary);
+        self.auxiliary_deadline = draw.animation_deadline;
+        Some((surface, cursor))
+    }
+
     pub fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut DrawContext) -> Cursor {
+        self.render_where(area, surface, cx, |_| true)
+    }
+
+    fn render_where(
+        &mut self,
+        area: Rect,
+        surface: &mut Surface,
+        cx: &mut DrawContext,
+        include: impl Fn(&dyn Component) -> bool,
+    ) -> Cursor {
         *cx.hyperlinks.get_mut() = ui_core::hyperlinks::HyperlinkBuffer::new(area);
         cx.cursor_exclusions.clear();
         cx.animation_deadline = None;
-        let owner = self.layers.iter().rposition(|layer| layer.owns_cursor());
+        let owner = self
+            .layers
+            .iter()
+            .rposition(|layer| include(layer.as_ref()) && layer.owns_cursor());
         for (index, layer) in self.layers.iter_mut().enumerate() {
+            if !include(layer.as_ref()) {
+                continue;
+            }
             cx.is_cursor_owner = owner == Some(index);
             if cx.is_cursor_owner {
                 // Overlays behind the active component cannot cover its cursor.

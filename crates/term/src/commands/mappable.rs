@@ -13,7 +13,7 @@ use crate::compositor;
 /// MappableCommands are commands that can be bound to keys, executable in
 /// normal, insert or select mode.
 ///
-/// There are three kinds:
+/// Hosts may also supply an action with their own dispatch policy.
 ///
 /// * Static: commands usually bound to keys and used for editing, movement,
 ///   etc., for example `move_char_left`.
@@ -22,6 +22,14 @@ use crate::compositor;
 /// * Macro: a sequence of keys to execute, for example `@miw`.
 #[derive(Clone)]
 pub enum MappableCommand {
+    /// A host-owned action. Keep identity, arguments and any custom label
+    /// available for keymap inspection without synthesizing input events.
+    Host {
+        name: String,
+        args: String,
+        doc: String,
+        run: fn(&mut Context, &str, &str),
+    },
     Typable {
         name: String,
         args: String,
@@ -82,6 +90,9 @@ impl MappableCommand {
 
     fn execute_inner(&self, cx: &mut Context) {
         match &self {
+            Self::Host {
+                name, args, run, ..
+            } => run(cx, name, args),
             Self::Typable { name, args, doc: _ } => {
                 let mut context = cx.as_ui();
                 match execute_keybinding(&mut context, name, args) {
@@ -112,7 +123,7 @@ impl MappableCommand {
 
     pub fn name(&self) -> &str {
         match &self {
-            Self::Typable { name, .. } => name,
+            Self::Host { name, .. } | Self::Typable { name, .. } => name,
             Self::Static { name, .. } => name,
             Self::Macro { name, .. } => name,
         }
@@ -122,7 +133,9 @@ impl MappableCommand {
     pub fn with_label(mut self, label: String) -> anyhow::Result<Self> {
         if !label.is_empty() {
             match &mut self {
-                Self::Typable { doc, .. } | Self::Macro { doc, .. } => *doc = label,
+                Self::Typable { doc, .. } | Self::Host { doc, .. } | Self::Macro { doc, .. } => {
+                    *doc = label
+                }
                 Self::Static { .. } => {
                     return Err(anyhow!(
                         "custom labels are only available for typable commands and macros"
@@ -135,7 +148,7 @@ impl MappableCommand {
 
     pub fn doc(&self) -> &str {
         match &self {
-            Self::Typable { doc, .. } => doc,
+            Self::Host { doc, .. } | Self::Typable { doc, .. } => doc,
             Self::Static { doc, .. } => doc,
             Self::Macro { doc, .. } => doc,
         }
@@ -147,6 +160,9 @@ impl fmt::Debug for MappableCommand {
         match self {
             MappableCommand::Static { name, .. } => {
                 f.debug_tuple("MappableCommand").field(name).finish()
+            }
+            MappableCommand::Host { name, args, .. } => {
+                f.debug_tuple("Host").field(name).field(args).finish()
             }
             MappableCommand::Typable { name, args, .. } => f
                 .debug_tuple("MappableCommand")
@@ -220,6 +236,14 @@ impl<'de> Deserialize<'de> for MappableCommand {
 impl PartialEq for MappableCommand {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::Host { name, args, .. },
+                Self::Host {
+                    name: other_name,
+                    args: other_args,
+                    ..
+                },
+            ) => name == other_name && args == other_args,
             (
                 MappableCommand::Typable {
                     name: first_name,

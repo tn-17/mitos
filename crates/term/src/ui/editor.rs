@@ -149,46 +149,14 @@ impl EditorView {
         cxt: &mut commands::Context,
         event: KeyEvent,
     ) -> Option<KeymapResult> {
-        let mut last_mode = mode;
         self.pseudo_pending.extend(self.keymaps.pending());
         let key_result = self.keymaps.get(mode, event);
         cxt.editor.autoinfo = self.keymaps.sticky();
         self.pending_auto_info_since = None;
 
-        let mut execute_command = |command: &commands::MappableCommand| {
-            command.execute(cxt);
-            if cxt.editor.should_close() {
-                return false;
-            }
-
-            let current_mode = cxt.editor.mode();
-            if current_mode != last_mode {
-                cxt.editor
-                    .events()
-                    .clone()
-                    .dispatch(OnModeSwitch {
-                        old_mode: last_mode,
-                        new_mode: current_mode,
-                        cx: cxt,
-                    })
-                    .report_to(cxt.editor.status_sender());
-
-                // HAXX: if we just entered insert mode from normal, clear key buf
-                // and record the command that got us into this mode.
-                if current_mode == Mode::Insert {
-                    // how we entered insert mode is important, and we should track that so
-                    // we can repeat the side effect.
-                    self.repeat.start_insert(command.clone());
-                }
-            }
-
-            last_mode = current_mode;
-            true
-        };
-
         match &key_result {
             KeymapResult::Matched(command) => {
-                execute_command(command);
+                self.execute_command(cxt, command);
             }
             KeymapResult::Pending(node) => {
                 if !node.is_sticky {
@@ -198,7 +166,7 @@ impl EditorView {
             }
             KeymapResult::MatchedSequence(commands) => {
                 for command in commands {
-                    if !execute_command(command) {
+                    if !self.execute_command(cxt, command) {
                         break;
                     }
                 }
@@ -206,6 +174,105 @@ impl EditorView {
             KeymapResult::NotFound | KeymapResult::Cancelled(_) => return Some(key_result),
         }
         None
+    }
+
+    pub(crate) fn execute_command(
+        &mut self,
+        cx: &mut commands::Context,
+        command: &commands::MappableCommand,
+    ) -> bool {
+        let old_mode = cx.editor.mode();
+        command.execute(cx);
+        if cx.editor.should_close() {
+            return false;
+        }
+        let new_mode = cx.editor.mode();
+        if new_mode != old_mode {
+            cx.editor
+                .events()
+                .clone()
+                .dispatch(OnModeSwitch {
+                    old_mode,
+                    new_mode,
+                    cx,
+                })
+                .report_to(cx.editor.status_sender());
+            if new_mode == Mode::Insert {
+                self.repeat.start_insert(command.clone());
+            }
+        }
+        true
+    }
+
+    fn discard_stale_completion(&mut self, editor: &mut Editor) {
+        if self.completion.is_some() && !view::features::completion::is_active(editor) {
+            self.clear_completion(editor);
+        }
+    }
+
+    fn accept_completion(&mut self, cx: &mut commands::Context) {
+        if let Some(completion) = &mut self.completion
+            && let EventResult::Consumed(Some(_)) = completion.accept(&mut cx.as_ui())
+        {
+            self.clear_completion(cx.editor);
+        }
+    }
+
+    pub(crate) fn execute(
+        &mut self,
+        context: &mut Context,
+        command: &commands::MappableCommand,
+        count: Option<NonZeroUsize>,
+        register: Option<char>,
+    ) -> EventResult {
+        let mut cx = commands::Context::from_ui(context);
+        cx.editor.reset_idle_timer();
+        cx.editor.status_msg = None;
+        self.keymaps.reset();
+        self.pending_auto_info_since = None;
+        self.pseudo_pending.clear();
+        self.on_next_key = None;
+        cx.editor.autoinfo = None;
+        cx.count = count.or(cx.interaction.count.take());
+        cx.register = register.or(cx.interaction.selected_register.take());
+        self.discard_stale_completion(cx.editor);
+        let inserting = cx.editor.mode() == Mode::Insert;
+        if inserting && !command.preserves_completion() {
+            self.accept_completion(&mut cx);
+        }
+        let (count, register) = (cx.count, cx.register);
+        if self.execute_command(&mut cx, command) && inserting {
+            self.record_insert_event(InsertEvent::Command {
+                command: command.clone(),
+                count,
+                register,
+            });
+        }
+        self.finish_input(&mut cx, None)
+    }
+
+    fn finish_input(&mut self, cx: &mut commands::Context, key: Option<KeyEvent>) -> EventResult {
+        self.on_next_key = cx.on_next_key_callback.take();
+        if self.on_next_key.is_some() {
+            self.pseudo_pending.extend(key);
+        } else {
+            self.pseudo_pending.clear();
+        }
+
+        if cx.editor.should_close() {
+            return EventResult::Ignored(None);
+        }
+
+        let config = cx.editor.config();
+        let mode = cx.editor.mode();
+        let (view, doc) = current!(cx.editor);
+        view.ensure_cursor_in_view(doc, config.scroll.padding);
+
+        // Leaving insert mode commits the whole insertion as a single undo step.
+        if mode != Mode::Insert {
+            cx.editor.commit_changes();
+        }
+        EventResult::Consumed(cx.take_callback())
     }
 
     pub(crate) fn insert_mode(
@@ -251,7 +318,7 @@ impl EditorView {
             key!('.') if self.keymaps.pending().is_empty() => {
                 if let Some(plan) = self.repeat.begin_replay() {
                     let count = cxt.interaction.count.map_or(1, NonZeroUsize::into);
-                    let result = plan.replay(cxt, count, |cx, key| self.insert_mode(cx, key));
+                    let result = plan.replay(cxt, count, self);
                     self.repeat.end_replay();
                     if let Err(error) = result {
                         cxt.editor.set_error(|| error.to_string());
@@ -650,9 +717,7 @@ impl Component for EditorView {
 
         // Lifecycle updates may be queued while input is already ready. Never let
         // a stale menu consume input after its shared session was invalidated.
-        if self.completion.is_some() && !view::features::completion::is_active(cx.editor) {
-            self.clear_completion(cx.editor);
-        }
+        self.discard_stale_completion(cx.editor);
 
         match event {
             Event::Paste(contents) => {
@@ -728,33 +793,16 @@ impl Component for EditorView {
                                     self.keymaps.preserves_completion(mode, key);
                                 let pending_command = !self.keymaps.pending().is_empty()
                                     || self.keymaps.sticky().is_some();
-                                let res = {
-                                    // use a fake context here
-                                    let mut cx = cx.as_ui();
-
-                                    let result = if pending_command {
-                                        EventResult::Ignored(None)
-                                    } else {
-                                        completion.handle_event(event, &mut cx)
-                                    };
-                                    match result {
-                                        EventResult::Consumed(callback) => {
-                                            consumed = true;
-                                            Some(callback)
-                                        }
-                                        _ if preserves_completion => None,
-                                        _ => match completion.accept(&mut cx) {
-                                            EventResult::Consumed(callback) => Some(callback),
-                                            _ => None,
-                                        },
-                                    }
-                                };
-
-                                if let Some(callback) = res
-                                    && callback.is_some()
+                                if !pending_command
+                                    && let EventResult::Consumed(callback) =
+                                        completion.handle_event(event, &mut cx.as_ui())
                                 {
-                                    // assume close_fn
-                                    self.clear_completion(cx.editor);
+                                    consumed = true;
+                                    if callback.is_some() {
+                                        self.clear_completion(cx.editor);
+                                    }
+                                } else if !preserves_completion {
+                                    self.accept_completion(&mut cx);
                                 }
                             }
 
@@ -770,34 +818,7 @@ impl Component for EditorView {
                     }
                 }
 
-                self.on_next_key = cx.on_next_key_callback.take();
-                if self.on_next_key.is_some() {
-                    self.pseudo_pending.push(key);
-                } else {
-                    self.pseudo_pending.clear();
-                }
-
-                // appease borrowck
-                let callback = cx.take_callback();
-
-                // if the command consumed the last view, skip the render.
-                // on the next loop cycle the Application will then terminate.
-                if cx.editor.should_close() {
-                    return EventResult::Ignored(None);
-                }
-
-                let config = cx.editor.config();
-                let mode = cx.editor.mode();
-                let (view, doc) = current!(cx.editor);
-
-                view.ensure_cursor_in_view(doc, config.scroll.padding);
-
-                // Store a history state if not in insert mode. This also takes care of
-                // committing changes when leaving insert mode.
-                if mode != Mode::Insert {
-                    cx.editor.commit_changes();
-                }
-                EventResult::Consumed(callback)
+                self.finish_input(&mut cx, Some(key))
             }
 
             Event::Mouse(event) => self.handle_mouse_event(event, &mut cx),

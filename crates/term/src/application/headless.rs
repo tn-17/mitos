@@ -1,6 +1,8 @@
 //! Editor and presentation services for a host that owns input, drawing and the runtime.
 
-use std::{path::Path, sync::Arc};
+mod layers;
+
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 use arc_swap::{access::Map, ArcSwap};
 use futures_util::StreamExt;
@@ -20,7 +22,7 @@ use crate::{
     config::{self, Config, ConfigEvent},
     handlers,
     job::{Callback, Jobs},
-    keymap::Keymaps,
+    keymap::{Keymaps, MappableCommand},
     ui::EditorView,
 };
 
@@ -104,7 +106,7 @@ impl Headless {
         jobs.interactive_requests.close();
         let mut handlers = Handlers::new(&config.load().editor, jobs.editor_callback_sender());
         handlers.watch_open_documents_only = true;
-        // Both command and editor configuration requests are unsupported by a fixed host.
+        // Commands cannot publish settings until a host opts into handling them.
         let (updates, _) = mpsc::unbounded_channel();
         handlers.config_requests = Some(ConfigRequests::new(|_| {
             anyhow::bail!("Embedded editor configuration is fixed")
@@ -138,22 +140,65 @@ impl Headless {
 
     /// Return whether the compositor consumed the host's input.
     pub fn dispatch(&mut self, event: &Event) -> bool {
+        self.dispatch_input(|compositor, cx| {
+            if let Event::Resize(width, height) = *event {
+                compositor.resize(Rect::new(0, 0, width, height));
+            }
+            compositor.handle_event(event, cx)
+        })
+    }
+
+    /// Receive proposed settings from commands such as :set and :toggle.
+    /// The host owns approval and publication. Trust and configuration reload
+    /// requests from the editor remain disabled.
+    pub fn config_updates(&mut self) -> mpsc::UnboundedReceiver<ConfigEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.updates = tx;
+        rx
+    }
+
+    /// Invoke an editor command directly, consuming any pending count and register
+    /// unless overridden. Like key input, callbacks run before ready write barriers.
+    pub fn execute(
+        &mut self,
+        command: &MappableCommand,
+        count: Option<NonZeroUsize>,
+        register: Option<char>,
+    ) -> bool {
+        self.dispatch_input(|compositor, cx| {
+            let Some(view) = compositor.find::<EditorView>() else {
+                return false;
+            };
+            let result = view.execute(cx, command, count, register);
+            match result {
+                crate::compositor::EventResult::Consumed(callback) => {
+                    if let Some(callback) = callback {
+                        callback(compositor, cx);
+                    }
+                    true
+                }
+                crate::compositor::EventResult::Ignored(_) => false,
+            }
+        })
+    }
+
+    fn dispatch_input(
+        &mut self,
+        input: impl FnOnce(&mut Compositor, &mut Context) -> bool,
+    ) -> bool {
         if self.editor.should_close() {
             return false;
         }
         self.jobs.smooth_scroll.finish(&mut self.editor);
-        if let Event::Resize(width, height) = *event {
-            self.compositor.resize(Rect::new(0, 0, width, height));
-        }
-        let handled = self.handle_input(event);
+        let handled = self.handle_input(input);
         self.jobs.smooth_scroll.shown = None;
         self.run_ready_barriers();
         handled
     }
 
-    fn handle_input(&mut self, event: &Event) -> bool {
-        self.compositor.handle_event(
-            event,
+    fn handle_input<T>(&mut self, input: impl FnOnce(&mut Compositor, &mut Context) -> T) -> T {
+        input(
+            &mut self.compositor,
             &mut Context {
                 config: config::Context {
                     current: &self.config.load(),
@@ -176,6 +221,7 @@ impl Headless {
             Some(callback) = self.jobs.callbacks.recv() => PendingEvent::Callback(callback),
             Some(result) = self.jobs.wait_futures.next() => PendingEvent::Required(result),
             event = self.editor.wait_event() => PendingEvent::Editor(event),
+            _ = self.compositor.wait_for_auxiliary_frame() => PendingEvent::Editor(EditorEvent::Redraw),
         }
     }
 
@@ -272,7 +318,10 @@ impl Headless {
             EditorEvent::Redraw => self.editor.begin_frame(),
             EditorEvent::IdleTimer => {
                 self.editor.clear_idle_timer();
-                return !self.editor.should_close() && self.handle_input(&Event::IdleTimeout);
+                return !self.editor.should_close()
+                    && self.handle_input(|compositor, cx| {
+                        compositor.handle_event(&Event::IdleTimeout, cx)
+                    });
             }
         }
         true
@@ -334,6 +383,54 @@ mod tests {
         let mut config = Config::default();
         config.editor.lsp.enable = false;
         Headless::new(config, Rect::new(0, 0, 80, 24))
+    }
+
+    #[tokio::test]
+    async fn direct_insert_commands_repeat_and_commit_as_one_edit() {
+        let mut app = application();
+        let id = app
+            .editor
+            .new_file_from_rope(Rope::from("base\n"), Action::VerticalSplit);
+        assert!(app.execute(&MappableCommand::insert_mode, None, None));
+        app.dispatch(&Event::Key(crate::key!('x')));
+        app.dispatch(&Event::Key(crate::key!('y')));
+        app.execute(&MappableCommand::delete_char_backward, None, None);
+        app.execute(&MappableCommand::normal_mode, None, None);
+        assert_eq!(app.editor.document(id).unwrap().text(), "xbase\n");
+        app.dispatch(&Event::Key(crate::key!('.')));
+        assert_eq!(app.editor.document(id).unwrap().text(), "xxbase\n");
+        assert_eq!(app.editor.mode(), view::document::Mode::Normal);
+        app.execute(&MappableCommand::undo, None, None);
+        assert_eq!(app.editor.document(id).unwrap().text(), "xbase\n");
+    }
+
+    #[tokio::test]
+    async fn direct_commands_apply_callbacks_and_consume_count_and_register() {
+        let mut app = application();
+        let id = app
+            .editor
+            .new_file_from_rope(Rope::from("abc\n"), Action::VerticalSplit);
+        app.execute(&MappableCommand::yank, None, Some('q'));
+        app.execute(
+            &MappableCommand::move_char_right,
+            NonZeroUsize::new(2),
+            None,
+        );
+        app.execute(&MappableCommand::select_register, None, None);
+        app.dispatch(&Event::Key(crate::key!('q')));
+        assert_eq!(app.interaction.selected_register, Some('q'));
+        app.execute(&MappableCommand::paste_before, NonZeroUsize::new(2), None);
+        assert_eq!(app.editor.document(id).unwrap().text(), "abaac\n");
+        assert_eq!(app.interaction.selected_register, None);
+        app.execute(&"@ix<esc>".parse().unwrap(), None, None);
+        assert!(app
+            .editor
+            .document(id)
+            .unwrap()
+            .text()
+            .chars()
+            .any(|ch| ch == 'x'));
+        assert!(app.interaction.macro_replaying.is_empty());
     }
 
     #[tokio::test]

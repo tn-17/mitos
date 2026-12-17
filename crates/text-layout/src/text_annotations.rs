@@ -295,6 +295,18 @@ impl Debug for TextAnnotations<'_> {
 }
 
 impl<'a> TextAnnotations<'a> {
+    /// Sorted inline runs in display order, for frontends with native text layout.
+    pub fn inline_layers(&self) -> impl Iterator<Item = &'a [InlineAnnotation]> + '_ {
+        self.inline_annotations
+            .iter()
+            .map(|layer| layer.annotations)
+    }
+
+    /// Sorted replacements in paint order. The last overlay at a position wins.
+    pub fn overlay_layers(&self) -> impl Iterator<Item = &'a [Overlay]> + '_ {
+        self.overlays.iter().map(|layer| layer.annotations)
+    }
+
     /// Skipping raw text cannot bypass annotations in the discarded tail.
     /// Virtual-line sessions and overlays retain their ordinary traversal.
     pub(crate) fn can_skip_unwrapped_tail(&self, range: Range<usize>) -> bool {

@@ -1,6 +1,6 @@
 //! Recording and replay of the terminal's last insert or replacement operation.
 
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use editor_core::Tendril;
 use ui_core::input::KeyEvent;
@@ -20,6 +20,11 @@ pub(crate) enum RepeatPlan {
 #[derive(Debug, Clone)]
 pub(crate) enum InsertEvent {
     Key(KeyEvent),
+    Command {
+        command: MappableCommand,
+        count: Option<NonZeroUsize>,
+        register: Option<char>,
+    },
     CompletionApply(view::features::completion::CompletionApply),
     InlineCompletionApply(view::features::inline_completion::AppliedInlineCompletion),
     TriggerCompletion,
@@ -81,7 +86,7 @@ impl RepeatPlan {
         &self,
         cx: &mut Context,
         count: usize,
-        mut insert_key: impl FnMut(&mut Context, KeyEvent) -> Result<(), view::editing::EditError>,
+        editor: &mut crate::ui::EditorView,
     ) -> Result<(), RepeatError> {
         for _ in 0..count {
             match self {
@@ -98,7 +103,22 @@ impl RepeatPlan {
                         match event {
                             InsertEvent::Key(key) => {
                                 replay::validate_target(current_ref!(cx.editor).1)?;
-                                insert_key(cx, *key)?;
+                                editor.insert_mode(cx, *key)?;
+                            }
+                            InsertEvent::Command {
+                                command,
+                                count,
+                                register,
+                            } => {
+                                replay::validate_target(current_ref!(cx.editor).1)?;
+                                let previous = (cx.count, cx.register);
+                                cx.count = *count;
+                                cx.register = *register;
+                                let open = editor.execute_command(cx, command);
+                                (cx.count, cx.register) = previous;
+                                if !open {
+                                    return Ok(());
+                                }
                             }
                             InsertEvent::CompletionApply(applied) => {
                                 let (view, doc) = current!(cx.editor);

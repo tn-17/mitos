@@ -196,23 +196,47 @@ impl Keymaps {
         self.sticky = None;
     }
 
-    pub fn sticky(&self) -> Option<Info> {
+    fn sticky_node<'a>(&self, maps: &'a HashMap<Mode, KeyTrie>) -> Option<&'a KeyTrieNode> {
         let (mode, path) = self.sticky.as_ref()?;
-        self.map
-            .load()
-            .get(mode)?
-            .search(path)?
-            .node()
-            .map(KeyTrieNodeExt::infobox)
+        maps.get(mode)?.search(path)?.node()
+    }
+
+    pub fn sticky(&self) -> Option<Info> {
+        self.sticky_node(&self.map()).map(KeyTrieNodeExt::infobox)
+    }
+
+    /// Inspect the live binding table without consuming keys or cloning the subtree.
+    /// The prefix consists of the sticky path followed by the pending keys.
+    pub fn active_prefix<T>(
+        &self,
+        mode: Mode,
+        inspect: impl FnOnce(&[KeyEvent], &[KeyEvent], &KeyTrieNode) -> T,
+    ) -> Option<T> {
+        if self.sticky.is_none() && !self.state.is_pending() {
+            return None;
+        }
+        let maps = self.map();
+        let (sticky, root) = match &self.sticky {
+            Some((_, path)) => (path.as_slice(), self.sticky_node(&maps)?),
+            None => (&[][..], maps.get(&mode)?.node()?),
+        };
+        let pending = self.pending();
+        Some(inspect(sticky, pending, root.at(pending)?))
+    }
+
+    fn next_binding(&self, mode: Mode, key: KeyEvent, test: impl FnOnce(&KeyTrie) -> bool) -> bool {
+        let maps = self.map();
+        let Some(root) = self.sticky_node(&maps).or_else(|| maps.get(&mode)?.node()) else {
+            return false;
+        };
+        root.at(self.pending())
+            .unwrap_or(root)
+            .get(&key)
+            .is_some_and(test)
     }
 
     pub fn contains_key(&self, mode: Mode, key: KeyEvent) -> bool {
-        let keymaps = &*self.map();
-        let keymap = &keymaps[&mode];
-        keymap
-            .search(self.pending())
-            .and_then(KeyTrie::node)
-            .is_some_and(|node| node.contains_key(&key))
+        self.next_binding(mode, key, |_| true)
     }
 
     /// Inspect the next binding without advancing pending or sticky keys.
@@ -225,16 +249,7 @@ impl Keymaps {
                 }),
             }
         }
-        let maps = self.map();
-        let root = self
-            .sticky
-            .as_ref()
-            .and_then(|(mode, path)| maps.get(mode)?.search(path))
-            .or_else(|| maps.get(&mode));
-        let mut path = self.pending().to_vec();
-        path.push(key);
-        root.and_then(|root| root.search(&path))
-            .is_some_and(preserves)
+        self.next_binding(mode, key, preserves)
     }
 
     /// Lookup `key` in the keymap to try and find a command to execute. Escape
@@ -245,11 +260,7 @@ impl Keymaps {
             self.sticky = None;
         }
         let keymaps = self.map.load();
-        let root = match self
-            .sticky
-            .as_ref()
-            .and_then(|(mode, path)| keymaps.get(mode)?.search(path)?.node())
-        {
+        let root = match self.sticky_node(&keymaps) {
             Some(node) => node,
             None => {
                 self.sticky = None;
@@ -307,6 +318,50 @@ mod tests {
     use editor_core::hashmap;
     use indexmap::indexmap;
     use ui_core::input::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn active_prefix_tracks_nested_sticky_paths_and_bound_digits() {
+        let keys = hashmap! { Mode::Normal => keymap!({ "Normal"
+            "g" => { "Group"
+                "s" => { "Sticky" sticky=true
+                    "1" => move_line_down,
+                    "x" => { "Nested"
+                        "2" => move_line_up,
+                    },
+                },
+            },
+        }) };
+        let mut maps = Keymaps::new(Box::new(Constant(keys)));
+        let mode = Mode::Normal;
+        let prefix = |maps: &Keymaps| {
+            maps.active_prefix(mode, |sticky, pending, node| {
+                (sticky.to_vec(), pending.to_vec(), node.name.clone())
+            })
+        };
+        assert_eq!(prefix(&maps), None);
+        maps.get(mode, key!('g'));
+        assert_eq!(
+            prefix(&maps),
+            Some((vec![], vec![key!('g')], "Group".into()))
+        );
+        maps.get(mode, key!('s'));
+        let sticky = vec![key!('g'), key!('s')];
+        assert!(maps.contains_key(mode, key!('1')));
+        maps.get(mode, key!('x'));
+        assert!(!maps.contains_key(mode, key!('1')));
+        assert!(maps.contains_key(mode, key!('2')));
+        assert_eq!(
+            prefix(&maps),
+            Some((sticky.clone(), vec![key!('x')], "Nested".into()))
+        );
+        assert_eq!(
+            maps.get(mode, key!('2')),
+            KeymapResult::Matched(MappableCommand::move_line_up)
+        );
+        assert_eq!(prefix(&maps), Some((sticky, vec![], "Sticky".into())));
+        maps.get(mode, key!(Esc));
+        assert_eq!(prefix(&maps), None);
+    }
 
     #[test]
     fn shared_lookup_preserves_sticky_prefixes_and_editor_cancellation_keys() {
