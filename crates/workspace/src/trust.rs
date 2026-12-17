@@ -217,7 +217,14 @@ impl WorkspaceTrust {
         config: Option<Config>,
         lsp: bool,
     ) -> io::Result<Self> {
-        let root = canonical_directory(root)?;
+        // Recovery may run after a rename or unmount. A session with no
+        // permissions can retain the original absolute identity so dirty
+        // documents remain editable; never follow its replacement.
+        let root = if config.is_none() && !lsp && root.is_absolute() {
+            root.to_owned()
+        } else {
+            canonical_directory(root)?
+        };
         // The persistent format stores one UTF-8 path on a single line, trimmed on read.
         if !root
             .to_str()

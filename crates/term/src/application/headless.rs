@@ -70,7 +70,23 @@ impl Headless {
             "Profile trust does not cover the selected root"
         );
         Editor::validate_theme(&profile.theme)?;
-        SnippetStore::for_session(&profile.snippets, &profile.trust)
+        let snippets = SnippetStore::for_session(&profile.snippets, &profile.trust)?;
+        // Loading languages, theme files and snippet directories can take
+        // time. Never publish a snapshot whose authorization has gone stale.
+        let allowed = || {
+            use workspace::trust::TrustQuery;
+            [TrustQuery::LocalConfig, TrustQuery::Lsp]
+                .map(|query| profile.trust.query(&profile.root, query).is_trusted())
+        };
+        let before = allowed();
+        if before.contains(&true) {
+            profile.trust.invalidate(&profile.root);
+            anyhow::ensure!(
+                allowed() == before,
+                "Workspace permissions changed while loading configuration"
+            );
+        }
+        Ok(snippets)
     }
 
     /// Publish a complete snapshot without replacing the editor, its documents,
@@ -578,6 +594,32 @@ mod tests {
             assert!(app.interaction.selected_register.is_none());
             app.dispatch(&Event::Key(crate::key!(Esc)));
         }
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_grant_cannot_publish_and_missing_root_can_recover() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let mut app = Headless::configured(profile(&root, false)?, Rect::new(0, 0, 80, 24))?;
+        let id = app
+            .editor
+            .new_file_from_rope(Rope::from("draft"), Action::VerticalSplit);
+        app.execute(&MappableCommand::insert_mode, None, None);
+        app.dispatch(&Event::Key(crate::key!('x')));
+        let mut pending = profile(&root, false)?;
+        pending.trust.trust(&root)?;
+        pending.status = pending.trust.status(&root);
+        pending.config.editor.text_width = 37;
+        std::fs::create_dir(root.join(".mitos"))?;
+        std::fs::write(root.join(".mitos/config.toml"), "theme='default'")?;
+        assert!(app.reconfigure(pending).is_err());
+        assert_ne!(app.editor.config().text_width, 37);
+        directory.close()?;
+        app.reconfigure(Profile::restricted(&root, false, false)?)?;
+        assert!(!app.editor.config().lsp.enable);
+        assert_eq!(app.editor.document(id).unwrap().text(), "xdraft");
         assert!(app.close().await.is_empty());
         Ok(())
     }
