@@ -1,6 +1,6 @@
 //! Submitted command sequences pause for asynchronous expansion and deferred commands.
 
-use command_line::{Args, Signature, Tokenizer};
+use command_line::{Args, Signature};
 use editor_config::CustomCommand;
 use futures_util::{future::BoxFuture, FutureExt};
 use std::{borrow::Cow, collections::VecDeque};
@@ -37,7 +37,7 @@ struct Sequence {
 
 /// Capture target identity as well as text/selection. Switching away and back
 /// cannot make a command valid against a replacement binding.
-struct Target {
+pub struct Target {
     owner: view::callbacks::EditorCallbackSender,
     view: view::ViewId,
     binding: u64,
@@ -47,7 +47,7 @@ struct Target {
 }
 
 impl Target {
-    fn capture(editor: &Editor) -> Self {
+    pub fn capture(editor: &Editor) -> Self {
         let (view, doc) = view::current_ref!(editor);
         Self {
             owner: editor.callback_sender().clone(),
@@ -59,7 +59,7 @@ impl Target {
         }
     }
 
-    fn is_current(&self, editor: &Editor) -> bool {
+    pub fn is_current(&self, editor: &Editor) -> bool {
         self.owner.same_destination(editor.callback_sender())
             && editor.tree.focus() == self.view
             && editor.tree.try_get(self.view).is_some_and(|view| {
@@ -89,36 +89,33 @@ impl Command {
             Invocation::Typable(command) => Some(command.name),
             Invocation::Shell(_) => None,
         };
-        async move {
-            let mut parser = Tokenizer::new(&input, true);
-            let mut args = Args::new(signature, true);
-            while let Some(token) = args
-                .read_token(&mut parser)
-                .map_err(|error| anyhow::anyhow!("{error}"))?
-            {
-                let value = context.expand(token, &positional).await?;
-                args.push(Cow::Owned(value.into_owned()))
-                    .map_err(|error| anyhow::anyhow!("{error}"))?;
-            }
-            args.finish().map_err(|error| anyhow::anyhow!("{error}"))?;
-            Ok(args)
-        }
-        .map(move |result: anyhow::Result<Args<'static>>| {
-            result.map_err(|error| match name {
-                Some(name) => anyhow::anyhow!("'{name}': {error:#}"),
-                None => error,
+        async move { context.arguments(signature, &input, &positional).await }
+            .map(move |result: anyhow::Result<Args<'static>>| {
+                result.map_err(|error| match name {
+                    Some(name) => anyhow::anyhow!("'{name}': {error:#}"),
+                    None => error,
+                })
             })
-        })
-        .boxed()
+            .boxed()
     }
+}
 
+pub(crate) fn execute_expanded(
+    cx: &mut compositor::Context,
+    command: &TypableCommand,
+    args: Args,
+) -> anyhow::Result<Option<compositor::Callback>> {
+    Invocation::Typable(command.clone()).apply(cx, args, &mut Sequence::default())
+}
+
+impl Invocation {
     fn apply(
         self,
         cx: &mut compositor::Context,
         args: Args,
         sequence: &mut Sequence,
     ) -> anyhow::Result<Option<compositor::Callback>> {
-        match self.invocation {
+        match self {
             Invocation::Typable(command) => if command.name == "goto" {
                 sequence
                     .preview
@@ -192,7 +189,8 @@ impl Sequence {
                 Step::Command(command) => {
                     let mut args = command.arguments(cx.editor, cx.jobs.interactive_shell());
                     if let Some(result) = args.as_mut().now_or_never() {
-                        match result.and_then(|args| command.apply(cx, args, &mut self)) {
+                        match result.and_then(|args| command.invocation.apply(cx, args, &mut self))
+                        {
                             Ok(callback) => callbacks.extend(callback),
                             Err(error) => {
                                 self.preview.abort(cx.editor);
@@ -216,19 +214,20 @@ impl Sequence {
                             let Some(result) = result else {
                                 return;
                             };
-                            let result =
-                                match result.and_then(|args| command.apply(cx, args, &mut self)) {
-                                    Ok(callback) => {
-                                        if let Some(callback) = callback {
-                                            callback(compositor, cx);
-                                        }
-                                        self.run(cx)
+                            let result = match result
+                                .and_then(|args| command.invocation.apply(cx, args, &mut self))
+                            {
+                                Ok(callback) => {
+                                    if let Some(callback) = callback {
+                                        callback(compositor, cx);
                                     }
-                                    Err(error) => {
-                                        self.preview.abort(cx.editor);
-                                        Err(error)
-                                    }
-                                };
+                                    self.run(cx)
+                                }
+                                Err(error) => {
+                                    self.preview.abort(cx.editor);
+                                    Err(error)
+                                }
+                            };
                             match result {
                                 Ok(callbacks) => {
                                     for callback in callbacks {
@@ -331,53 +330,24 @@ fn preview_arguments<'a>(
 
 /// Resolve named commands without running them. Embedded hosts must be able
 /// to intercept each step (particularly writes, clipboard and shell commands).
-/// A host with literal filename arguments does not need command-line quoting.
+/// Keep positionals separate until expansion: a value containing a quote or
+/// percent sign is data, never command syntax, even inside a quoted token.
 pub fn configured_steps(
     custom: &CustomCommand,
     args: &str,
-    literal: impl Fn(&str) -> bool,
-) -> anyhow::Result<Vec<MappableCommand>> {
+) -> anyhow::Result<(Vec<MappableCommand>, std::sync::Arc<[Cow<'static, str>]>)> {
     let positional = Args::parse(args, Signature::DEFAULT, false, |token| Ok(token.content))
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    custom
+    let commands = custom
         .commands
         .iter()
-        .map(|configured| {
-            let mut command = MappableCommand::from_keybinding(configured)?;
-            if let MappableCommand::Typable { name, args, .. } = &mut command
-                && args.contains("%arg")
-            {
-                let mut tokenizer = Tokenizer::new(args, true);
-                let mut output = String::new();
-                let mut start = 0;
-                while let Some(token) = tokenizer.next() {
-                    let token = token.map_err(|error| anyhow::anyhow!("{error}"))?;
-                    if token.kind
-                        != command_line::TokenKind::Expansion(command_line::ExpansionKind::Arg)
-                    {
-                        continue;
-                    }
-                    let end = tokenizer.pos();
-                    let offset = args[..token.content_start]
-                        .rfind("%arg")
-                        .expect("argument expansion");
-                    output.push_str(&args[start..offset]);
-                    let value = expansion::expand_only_arg(token, positional.as_slice())?;
-                    if literal(name) {
-                        output.push_str(&value);
-                    } else {
-                        output.push('\'');
-                        output.push_str(&value.replace('\'', "''"));
-                        output.push('\'');
-                    }
-                    start = end;
-                }
-                output.push_str(&args[start..]);
-                *args = output;
-            }
-            Ok(command)
-        })
-        .collect()
+        .map(|configured| MappableCommand::from_keybinding(configured))
+        .collect::<anyhow::Result<_>>()?;
+    let positional = positional
+        .iter()
+        .map(|value| Cow::Owned(value.to_string()))
+        .collect();
+    Ok((commands, positional))
 }
 
 fn resolve(editor: &Editor, input: &str, validate: bool) -> anyhow::Result<VecDeque<Step>> {

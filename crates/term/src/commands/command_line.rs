@@ -1,7 +1,8 @@
 //! Terminal command prompt, dispatch, help, and completion.
 
 mod execution;
-pub use execution::configured_steps;
+pub(crate) use execution::execute_expanded;
+pub use execution::{configured_steps, Target as CommandTarget};
 pub(super) use execution::{execute_keybinding, execute_shell};
 
 use std::{borrow::Cow, fmt::Write, ops};

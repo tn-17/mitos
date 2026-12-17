@@ -14,7 +14,12 @@ const DEFAULT_TAB_WIDTH: usize = 4;
 impl Document {
     /// Re-read path-based settings before resolving indentation, line endings, and spelling.
     pub(crate) fn refresh_settings(&mut self) {
+        let had_line_ending = self.editor_config.line_ending.is_some();
         self.detect_editor_config();
+        if had_line_ending && self.editor_config.line_ending.is_none() {
+            // Empty and unterminated buffers have no line ending to re-detect.
+            self.line_ending = self.config.load().files.default_line_ending.into();
+        }
         self.detect_indent_and_line_ending();
     }
 
@@ -76,7 +81,9 @@ impl Document {
 
     pub fn detect_editor_config(&mut self) {
         self.editor_config = if self.config.load().files.editor_config {
-            self.path().map(EditorConfig::find).unwrap_or_default()
+            self.path()
+                .map(|path| EditorConfig::find(path, self.file.session_root.as_deref()))
+                .unwrap_or_default()
         } else {
             EditorConfig::default()
         };

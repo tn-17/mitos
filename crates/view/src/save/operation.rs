@@ -185,6 +185,8 @@ impl SaveOperation {
         // Build formatting only after all action kinds have completed: each stage
         // must see edits from its predecessor, including language overrides.
         if self.request.auto_format
+            && editor.config().format.on_save
+            && super::trusted(&editor.workspace_trust)
             && let Some(format) = doc.auto_format_for_view(editor, self.request.origin)
         {
             let snapshot = Box::new(FormatSnapshot::new(editor, doc, format.server));
@@ -221,6 +223,7 @@ impl SaveOperation {
                 self.request.force,
                 false,
                 self.activity,
+                self.request.auto_permit,
             )
             .map_err(SaveError::Write)?;
         Ok(SaveProgress::Queued)
@@ -234,6 +237,14 @@ impl SaveUpdate {
             .activity
             .as_ref()
             .is_some_and(ActivityGuard::is_canceled)
+        {
+            return Err(SaveError::Canceled);
+        }
+        if operation
+            .request
+            .auto_permit
+            .as_ref()
+            .is_some_and(|permit| permit.upgrade().is_none())
         {
             return Err(SaveError::Canceled);
         }

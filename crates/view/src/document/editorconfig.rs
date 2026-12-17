@@ -42,11 +42,24 @@ impl EditorConfig {
     /// Finds any configuration in `.editorconfig` files which applies to the given path.
     ///
     /// If no configuration applies then `EditorConfig::default()` is returned.
-    pub(super) fn find(path: &Path) -> Self {
+    pub(super) fn find(path: &Path, root: Option<&Path>) -> Self {
+        if root.is_some_and(|root| !crate::save::in_session(root, path)) {
+            return Self::default();
+        }
         let mut configs = Vec::new();
         // <https://spec.editorconfig.org/#file-processing>
-        for ancestor in path.ancestors() {
+        for ancestor in path.ancestors().skip(1) {
+            if root.is_some_and(|root| !ancestor.starts_with(root)) {
+                break;
+            }
             let editor_config_file = ancestor.join(".editorconfig");
+            if root.is_some()
+                && !editor_config_file
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+            {
+                continue;
+            }
             let Ok(contents) = fs::read_to_string(&editor_config_file) else {
                 continue;
             };

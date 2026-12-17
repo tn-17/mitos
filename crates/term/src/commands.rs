@@ -42,7 +42,8 @@ pub use catalog::{
     CommandAction, CommandArgs, TypableCommand, SHELL_ARGS, TYPABLE_COMMAND_LIST,
     TYPABLE_COMMAND_MAP,
 };
-pub use command_line::{complete_command_args, configured_steps};
+pub(crate) use command_line::execute_expanded;
+pub use command_line::{complete_command_args, configured_steps, CommandTarget};
 pub use completion::completion;
 pub use context::{Context, OnKeyCallback};
 pub use dap::{

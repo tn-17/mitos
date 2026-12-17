@@ -52,6 +52,8 @@ pub enum DocumentOpenError {
 #[derive(Debug, Clone)]
 pub(super) struct FileState {
     path: Option<PathBuf>,
+    pub(super) session_root: Option<PathBuf>,
+    recovered_version: Option<i32>,
     relative_path: OnceLock<Option<PathBuf>>,
     display_path: OnceLock<Option<PathBuf>>,
     workspace_root: OnceLock<PathBuf>,
@@ -98,6 +100,7 @@ impl FileContents {
         config: &FilesConfig,
         initial_line: Option<&str>,
         cancel: Option<&event::TaskHandle>,
+        session_root: Option<&Path>,
     ) -> Result<Self, DocumentOpenError> {
         let metadata = path.metadata().ok();
         // Opening a FIFO or device can block without any readable file content.
@@ -108,7 +111,7 @@ impl FileContents {
             return Err(DocumentOpenError::IrregularFile);
         }
         let editor_config = if config.editor_config {
-            EditorConfig::find(path)
+            EditorConfig::find(path, session_root)
         } else {
             EditorConfig::default()
         };
@@ -206,6 +209,8 @@ impl FileState {
     pub(super) fn new(encoding: &'static Encoding, has_bom: bool) -> Self {
         Self {
             path: None,
+            session_root: None,
+            recovered_version: None,
             relative_path: OnceLock::new(),
             display_path: OnceLock::new(),
             workspace_root: OnceLock::new(),
@@ -249,6 +254,21 @@ impl Document {
         Ok(doc)
     }
 
+    pub(crate) fn set_session_root(&mut self, root: Option<&Path>) {
+        self.file.session_root = root.map(Path::to_owned);
+    }
+
+    /// Recovering a draft is not consent to publish it on the next timer or blur.
+    pub fn mark_recovered(&mut self) {
+        self.file.recovered_version = Some(self.version());
+    }
+
+    pub(crate) fn can_auto_save(&self) -> bool {
+        !self.is_readonly()
+            && !self.file.missing_on_open
+            && self.file.recovered_version != Some(self.version())
+    }
+
     /// Whether editing is forbidden by the origin, binary content, or filesystem permissions.
     pub fn is_readonly(&self) -> bool {
         self.file.readonly || self.is_source_readonly()
@@ -284,8 +304,14 @@ impl Document {
         syntax_loader: Arc<syntax::Loader>,
         initial_line: Option<&str>,
     ) -> Result<Self, DocumentOpenError> {
-        let contents =
-            FileContents::read(path, encoding, &config.load().files, initial_line, None)?;
+        let contents = FileContents::read(
+            path,
+            encoding,
+            &config.load().files,
+            initial_line,
+            None,
+            None,
+        )?;
         Ok(contents.into_document(config, syntax_loader, detect_language))
     }
 
@@ -317,7 +343,7 @@ impl Document {
         anyhow::Error,
     > {
         let path = path.map(|path| path.into());
-        self.save_impl(path, force, false)
+        self.save_impl(path, force, false, None)
     }
 
     /// The `Document`'s text is encoded according to its encoding and written to the file located
@@ -327,6 +353,7 @@ impl Document {
         path: Option<PathBuf>,
         force: bool,
         require_new: bool,
+        auto: Option<(std::sync::Weak<()>, workspace::WorkspaceTrust)>,
     ) -> Result<
         impl Future<Output = Result<DocumentSavedEvent, anyhow::Error>> + 'static + Send + use<>,
         anyhow::Error,
@@ -349,6 +376,17 @@ impl Document {
         // we clone and move text + path into the future so that we asynchronously save the current
         // state without blocking any further edits.
         let snapshot = self.snapshot();
+        // Host preflight may precede a formatter, language-server hooks, or a
+        // queued write. Keep the cheap rope snapshot to recheck at execution.
+        let expected = if self.file.session_root.is_some()
+            && path.is_none()
+            && !force
+            && !self.file.missing_on_open
+        {
+            self.breakpoint_saved_text.clone()
+        } else {
+            None
+        };
         let (path, create_new) = match path {
             Some(path) => {
                 // A save-as has its own baseline. If the destination is absent at
@@ -424,6 +462,25 @@ impl Document {
                 Err(err) => return Err(err.into()),
             };
             let must_copy = is_hardlink || is_symlink;
+            if let Some((permit, trust)) = auto {
+                anyhow::ensure!(
+                    permit.upgrade().is_some()
+                        && !must_copy
+                        && write_path == path
+                        && expected.is_some()
+                        && crate::save::trusted(&trust)
+                        && trust
+                            .language_session_root()
+                            .is_some_and(|root| crate::save::in_session(root, &path)),
+                    "Auto-save no longer authorized for this file"
+                );
+            }
+            if let Some(expected) = expected {
+                anyhow::ensure!(
+                    Self::disk_matches(&path, &expected, encoding_with_bom_info, false)?,
+                    "File changed on disk; not overwriting"
+                );
+            }
             let backup = if !create_new && atomic_save && path.exists() {
                 let path_ = write_path.clone();
                 // hacks: we use tempfile to handle the complex task of creating
@@ -559,32 +616,45 @@ impl Document {
     /// Compare an editor-owned file with its last opened, reloaded or written
     /// snapshot, even when filesystem timestamps cannot distinguish changes.
     pub fn disk_matches_saved(&self) -> io::Result<bool> {
-        use std::io::BufRead;
-
         let (Some(path), Some(saved)) = (self.path(), &self.breakpoint_saved_text) else {
             return Ok(false);
         };
+        Self::disk_matches(
+            path,
+            saved,
+            (self.encoding(), self.file.has_bom),
+            self.file.missing_on_open,
+        )
+    }
+
+    fn disk_matches(
+        path: &Path,
+        saved: &Rope,
+        (encoding, has_bom): (&'static Encoding, bool),
+        missing_on_open: bool,
+    ) -> io::Result<bool> {
+        use std::io::BufRead;
         let metadata = match path.metadata() {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(self.file.missing_on_open);
+                return Ok(missing_on_open);
             }
             Err(err) => return Err(err),
         };
-        if self.file.missing_on_open || !metadata.is_file() {
+        if missing_on_open || !metadata.is_file() {
             return Ok(false);
         }
 
-        if self.encoding() != encoding::UTF_8 {
+        if encoding != encoding::UTF_8 {
             let disk = read_file(&mut std::fs::File::open(path)?, None)?;
             return Ok(!disk.binary
-                && disk.encoding == self.encoding()
-                && disk.has_bom == self.file.has_bom
+                && disk.encoding == encoding
+                && disk.has_bom == has_bom
                 && &disk.text == saved);
         }
 
         // Compare UTF-8 in bounded reads without decoding a second rope.
-        let bom = if self.file.has_bom { "\u{feff}" } else { "" };
+        let bom = if has_bom { "\u{feff}" } else { "" };
         if metadata.len() != (saved.len() + bom.len()) as u64 {
             return Ok(false);
         }

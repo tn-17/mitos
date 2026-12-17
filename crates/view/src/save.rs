@@ -15,7 +15,50 @@ pub use queue::FileWriteBlock;
 pub(crate) use queue::WriteQueue;
 pub(crate) use queue::WriteReservation;
 
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    sync::Weak,
+};
+use workspace::{trust::TrustQuery, WorkspaceTrust};
+
+/// A lexical prefix is insufficient: a parent or the file itself may be a
+/// symlink. New files must have a real parent and no dangling final link.
+pub(crate) fn in_session(root: &Path, path: &Path) -> bool {
+    path.starts_with(root)
+        && match path.canonicalize() {
+            Ok(real) => real == path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                path.symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && path.parent().is_some_and(|parent| {
+                        parent.canonicalize().is_ok_and(|real| real == parent)
+                    })
+            }
+            Err(_) => false,
+        }
+}
+
+pub(crate) fn trusted(trust: &WorkspaceTrust) -> bool {
+    trust.language_session_root().is_none_or(|root| {
+        trust.invalidate(root);
+        trust.query(root, TrustQuery::LocalConfig).is_trusted()
+    })
+}
+
+fn auto_save_eligible(editor: &Editor, doc: &Document) -> bool {
+    let Some(root) = editor.workspace_trust.language_session_root() else {
+        return true;
+    };
+    doc.can_auto_save()
+        && doc.path().is_some_and(|path| {
+            in_session(root, path)
+                && path.is_file()
+                && !editor.file_is_writing(path)
+                && !editor.file_writes_blocked(path)
+                && stdx::faccess::hardlink_count(path).is_ok_and(|count| count == 1)
+                && doc.disk_matches_saved().unwrap_or(false)
+        })
+}
 
 use crate::editing::EditError;
 use crate::{Document, DocumentId, Editor, ViewId};
@@ -55,6 +98,7 @@ pub struct PreparedSave {
     pub auto_format: bool,
     pub code_actions: bool,
     pub(crate) reason: lsp_client::lsp::TextDocumentSaveReason,
+    pub(crate) auto_permit: Option<Weak<()>>,
 }
 
 /// Normalize a document and checkpoint its edits before submitting a save.
@@ -91,6 +135,7 @@ fn prepare_with_config(
             auto_format: false,
             code_actions: false,
             reason: lsp_client::lsp::TextDocumentSaveReason::MANUAL,
+            auto_permit: None,
         });
     }
 
@@ -128,6 +173,7 @@ fn prepare_with_config(
         auto_format: config.format.on_save && options.auto_format,
         code_actions,
         reason: lsp_client::lsp::TextDocumentSaveReason::MANUAL,
+        auto_permit: None,
     };
     editor.sync_document_views(doc_id);
     Ok(request)
@@ -142,6 +188,15 @@ fn prepare_with_config(
 pub fn save_all(
     editor: &mut Editor,
     options: WriteAllOptions,
+    submit: impl FnMut(&mut Editor, PreparedSave) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    save_matching(editor, options, |_, _| true, submit)
+}
+
+fn save_matching(
+    editor: &mut Editor,
+    options: WriteAllOptions,
+    eligible: impl Fn(&Editor, &Document) -> bool,
     mut submit: impl FnMut(&mut Editor, PreparedSave) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut errors: Vec<&'static str> = Vec::new();
@@ -150,7 +205,7 @@ pub fn save_all(
         .documents
         .iter()
         .filter_map(|(&id, doc)| {
-            if !doc.is_modified() {
+            if !doc.is_modified() || !eligible(editor, doc) {
                 return None;
             }
             if doc.path().is_none() {
@@ -200,7 +255,10 @@ pub(crate) fn auto_save_with_reason(
     editor: &mut Editor,
     reason: lsp_client::lsp::TextDocumentSaveReason,
 ) -> anyhow::Result<()> {
-    save_all(
+    if !trusted(&editor.workspace_trust) {
+        return Ok(());
+    }
+    save_matching(
         editor,
         WriteAllOptions {
             force: false,
@@ -208,8 +266,12 @@ pub(crate) fn auto_save_with_reason(
             auto_format: false,
             code_actions: false,
         },
+        auto_save_eligible,
         |editor, mut request| {
             request.reason = reason;
+            if editor.workspace_trust.language_session_root().is_some() {
+                request.auto_permit = Some(editor.handlers.auto_save.permit());
+            }
             editor.submit_save(request).map_err(Into::into)
         },
     )

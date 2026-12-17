@@ -136,6 +136,10 @@ where
             EditorEvent::ConfigEvent(event) => {
                 self.handle_config_events(event);
             }
+            EditorEvent::ServerCommand(..) => {
+                self.editor
+                    .set_error(|| "Server command requires host approval");
+            }
             EditorEvent::LanguageServerMessage((id, call)) => {
                 self.handle_language_server_message(call, id).await;
             }

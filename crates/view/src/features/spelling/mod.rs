@@ -148,18 +148,20 @@ impl Editor {
         self.recheck_spelling_language(language);
     }
 
-    fn ignore_spelling_word_forever(&mut self, language: &SpellingLanguage, word: &str) {
+    fn ignore_spelling_word_forever(
+        &mut self,
+        language: &SpellingLanguage,
+        word: &str,
+    ) -> anyhow::Result<()> {
         let Some(file) = self.handlers.spelling.ignored_word_files.get_mut(language) else {
-            self.set_error(|| format!("Spelling ignore list '{language}' is not loaded"));
-            return;
+            anyhow::bail!("Spelling ignore list '{language}' is not loaded");
         };
-        match file.insert(word) {
-            Ok(true) => self.recheck_spelling_language(language),
-            Ok(false) => {}
-            Err(err) => {
-                self.set_error(|| format!("Could not save spelling ignore for '{language}': {err}"))
-            }
+        if file.insert(word).map_err(|err| {
+            anyhow::anyhow!("Could not save spelling ignore for '{language}': {err}")
+        })? {
+            self.recheck_spelling_language(language);
         }
+        Ok(())
     }
 
     fn recheck_spelling_language(&mut self, language: &SpellingLanguage) {
@@ -302,7 +304,7 @@ impl Editor {
                         ));
                         let ignored_language = language.clone();
                         let ignored_word = word.clone();
-                        actions.push(Action::new(
+                        actions.push(Action::persistent(
                             format!("Ignore '{word}' forever ({language})"),
                             SPELLING_ACTION_PRIORITY,
                             move |editor| {
@@ -313,25 +315,21 @@ impl Editor {
                         let language = language.clone();
                         let word = word.clone();
                         let title = format!("Add '{word}' to dictionary '{language}'");
-                        actions.push(Action::new(
+                        actions.push(Action::persistent(
                             title,
                             SPELLING_ACTION_PRIORITY,
                             move |editor| {
                                 let Some(dictionary) =
                                     editor.handlers.spelling.dictionaries.get_mut(&language)
                                 else {
-                                    return;
+                                    anyhow::bail!("Personal dictionary '{language}' is not loaded");
                                 };
                                 let path = loader::personal_dictionary_file(language.as_str());
-                                if let Err(err) = add_personal_word(dictionary, &path, &word) {
-                                    log::error!(
-                                "could not persist '{word}' to the personal dictionary: {err}"
-                            );
-                                    editor.set_error(|| {
-                                format!("Could not save personal dictionary '{language}': {err}")
-                            });
-                                    return;
-                                }
+                                add_personal_word(dictionary, &path, &word).map_err(|err| {
+                                    anyhow::anyhow!(
+                                        "Could not save personal dictionary '{language}': {err}"
+                                    )
+                                })?;
                                 // The dictionary's contents changed; re-check the open documents using it.
                                 send_blocking(
                                     &editor.handlers.spelling.event_tx,
@@ -339,6 +337,7 @@ impl Editor {
                                         language: language.clone(),
                                     },
                                 );
+                                Ok(())
                             },
                         ));
                     }

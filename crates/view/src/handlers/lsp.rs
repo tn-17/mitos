@@ -7,6 +7,12 @@ use crate::events::LanguageServerExited;
 use crate::Editor;
 use lsp_client::{lsp, LanguageServerId};
 
+#[derive(Debug)]
+pub struct ServerCommand {
+    pub origin: std::sync::Arc<crate::action::ActionOrigin>,
+    pub command: lsp::Command,
+}
+
 impl Editor {
     /// Clear this server's diagnostics, notify features, then remove its registry entry.
     /// Exit hooks still need the registered server and its document attachments.
@@ -104,6 +110,14 @@ impl Editor {
     }
 
     pub fn execute_lsp_command(&mut self, command: lsp::Command, server_id: LanguageServerId) {
+        if self.workspace_trust.language_session_root().is_some() {
+            let request = ServerCommand {
+                origin: crate::action::ActionOrigin::capture(self),
+                command,
+            };
+            self.present(|pending| pending.server_commands.push_back((server_id, request)));
+            return;
+        }
         // the command is executed on the server and communicated back
         // to the client asynchronously using workspace edits
         let Some(future) = self

@@ -14,6 +14,10 @@ pub(crate) struct Pending {
     pub trust: VecDeque<features::workspace_trust::TrustRequest>,
     pub workspace_edits: VecDeque<crate::workspace_edit::confirmation::ConfirmationRequest>,
     pub workspace_edit_active: bool,
+    pub server_commands: VecDeque<(
+        lsp_client::LanguageServerId,
+        crate::handlers::lsp::ServerCommand,
+    )>,
 }
 
 /// Clones retain the editor destination, including document-only signature triggers.
@@ -48,6 +52,12 @@ impl Inbox {
                         .map(EditorEvent::ReloadConfirmation)
                 })
                 .or_else(|| pending.trust.pop_front().map(EditorEvent::WorkspaceTrust))
+                .or_else(|| {
+                    pending
+                        .server_commands
+                        .pop_front()
+                        .map(|(id, command)| EditorEvent::ServerCommand(id, command))
+                })
                 .or_else(|| {
                     if pending.workspace_edit_active {
                         return None;

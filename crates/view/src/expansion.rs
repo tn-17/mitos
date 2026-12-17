@@ -1,7 +1,7 @@
 use futures_util::{future::BoxFuture, FutureExt};
 use std::{borrow::Cow, collections::HashMap, path::PathBuf, sync::Arc};
 
-use command_line::{ExpansionKind, Token, TokenKind, Tokenizer};
+use command_line::{Args, ExpansionKind, Signature, Token, TokenKind, Tokenizer};
 
 use anyhow::{anyhow, ensure, Result};
 
@@ -133,12 +133,17 @@ pub struct Context {
 
 impl Context {
     pub fn capture(editor: &Editor, source: &str) -> Self {
+        Self::capture_in(editor, source, stdx::env::current_working_dir())
+    }
+
+    /// Capture a submitted command without changing another editor's process cwd.
+    pub fn capture_in(editor: &Editor, source: &str, directory: PathBuf) -> Self {
         let (view, document) = current_ref!(editor);
         Self::capture_document(
             editor,
             document,
             Some(document.selection(view.id)),
-            stdx::env::current_working_dir(),
+            directory,
             source,
         )
         .expect("a focused document has a selection")
@@ -193,7 +198,11 @@ impl Context {
                                     self.variables.entry(variable)
                             {
                                 entry.insert(expand_variable(
-                                    editor, document, selection, variable,
+                                    editor,
+                                    document,
+                                    selection,
+                                    variable,
+                                    &self.directory,
                                 )?);
                             }
                         }
@@ -226,6 +235,28 @@ impl Context {
             }
         }
         Ok(())
+    }
+
+    /// Parse and expand a submitted command exactly once. Expanded values
+    /// are arguments, never command-line source.
+    pub async fn arguments(
+        &self,
+        signature: Signature,
+        input: &str,
+        positional: &[Cow<'_, str>],
+    ) -> Result<Args<'static>> {
+        let mut parser = Tokenizer::new(input, true);
+        let mut args = Args::new(signature, true);
+        while let Some(token) = args
+            .read_token(&mut parser)
+            .map_err(|error| anyhow!("{error}"))?
+        {
+            let value = self.expand(token, positional).await?;
+            args.push(Cow::Owned(value.into_owned()))
+                .map_err(|error| anyhow!("{error}"))?;
+        }
+        args.finish().map_err(|error| anyhow!("{error}"))?;
+        Ok(args)
     }
 
     /// Evaluate using captured editor inputs. Dropping this future kills an active shell.
@@ -450,6 +481,7 @@ fn expand_variable(
     doc: &Document,
     selection: Option<&Selection>,
     variable: Variable,
+    directory: &std::path::Path,
 ) -> Result<Cow<'static, str>> {
     let selection = || {
         selection
@@ -479,7 +511,7 @@ fn expand_variable(
         Variable::FilePathAbsolute => {
             let path = match doc.path() {
                 Some(path) => path.to_owned(),
-                None => stdx::env::current_working_dir(),
+                None => directory.to_owned(),
             }
             .to_string_lossy()
             .to_string();
@@ -489,7 +521,7 @@ fn expand_variable(
             doc.path()
                 .and_then(|path| path.parent())
                 .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(stdx::env::current_working_dir)
+                .unwrap_or_else(|| directory.to_owned())
                 .to_string_lossy()
                 .into_owned(),
         ),
@@ -497,8 +529,8 @@ fn expand_variable(
             let path = doc
                 .path()
                 .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(stdx::env::current_working_dir);
-            let workspace = workspace::ResolvedWorkspace::current().into_root();
+                .unwrap_or_else(|| directory.to_owned());
+            let workspace = workspace::ResolvedWorkspace::resolve(directory).into_root();
             Cow::Owned(
                 path.strip_prefix(workspace)
                     .unwrap_or(&path)
@@ -513,13 +545,9 @@ fn expand_variable(
                 .unwrap_or_default(),
         ),
         Variable::LineEnding => Cow::Borrowed(doc.line_ending.as_str()),
-        Variable::CurrentWorkingDirectory => std::borrow::Cow::Owned(
-            stdx::env::current_working_dir()
-                .to_string_lossy()
-                .to_string(),
-        ),
+        Variable::CurrentWorkingDirectory => Cow::Owned(directory.to_string_lossy().into_owned()),
         Variable::WorkspaceDirectory => std::borrow::Cow::Owned(
-            workspace::ResolvedWorkspace::current()
+            workspace::ResolvedWorkspace::resolve(directory)
                 .root()
                 .to_string_lossy()
                 .to_string(),

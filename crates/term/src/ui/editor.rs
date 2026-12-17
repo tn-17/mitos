@@ -41,6 +41,10 @@ pub struct EditorView {
     sidebar_area: Option<Rect>,
     resizing: Option<resize::Resize>,
     pub keymaps: Keymaps,
+    /// An embedded host may take a matched sequence for ordered dispatch.
+    /// Commands left in the vector run normally in the original key context.
+    pub sequence_handler: Option<fn(&mut commands::Context, &mut Vec<commands::MappableCommand>)>,
+    in_sequence: bool,
     pending_auto_info_since: Option<Instant>,
     on_next_key: Option<OnKeyCallback>,
     pseudo_pending: Vec<KeyEvent>,
@@ -58,6 +62,8 @@ impl EditorView {
             sidebar_area: None,
             resizing: None,
             keymaps,
+            sequence_handler: None,
+            in_sequence: false,
             pending_auto_info_since: None,
             on_next_key: None,
             pseudo_pending: Vec::new(),
@@ -154,11 +160,11 @@ impl EditorView {
         event: KeyEvent,
     ) -> Option<KeymapResult> {
         self.pseudo_pending.extend(self.keymaps.pending());
-        let key_result = self.keymaps.get(mode, event);
+        let mut key_result = self.keymaps.get(mode, event);
         cxt.editor.autoinfo = self.keymaps.sticky();
         self.pending_auto_info_since = None;
 
-        match &key_result {
+        match &mut key_result {
             KeymapResult::Matched(command) => {
                 self.execute_command(cxt, command);
             }
@@ -169,6 +175,9 @@ impl EditorView {
                 cxt.editor.autoinfo = Some(node.infobox());
             }
             KeymapResult::MatchedSequence(commands) => {
+                if let Some(handler) = self.sequence_handler {
+                    handler(cxt, commands);
+                }
                 for command in commands {
                     if !self.execute_command(cxt, command) {
                         break;
@@ -222,6 +231,17 @@ impl EditorView {
         }
     }
 
+    /// While a host dispatches a binding, its direct calls are steps of one
+    /// key, not independent insert events or undo boundaries. Restore the
+    /// previous state and commit normal-mode edits at the outer boundary.
+    pub fn set_sequence_active(&mut self, active: bool) -> bool {
+        std::mem::replace(&mut self.in_sequence, active)
+    }
+
+    pub fn sequence_active(&self) -> bool {
+        self.in_sequence
+    }
+
     pub(crate) fn execute(
         &mut self,
         context: &mut Context,
@@ -232,16 +252,21 @@ impl EditorView {
         let mut cx = commands::Context::from_ui(context);
         cx.editor.reset_idle_timer();
         cx.editor.status_msg = None;
-        self.reset_pending(cx.editor);
-        cx.count = count.or(cx.interaction.count.take());
-        cx.register = register.or(cx.interaction.selected_register.take());
+        if self.in_sequence {
+            cx.count = count;
+            cx.register = register;
+        } else {
+            self.reset_pending(cx.editor);
+            cx.count = count.or(cx.interaction.count.take());
+            cx.register = register.or(cx.interaction.selected_register.take());
+        }
         self.discard_stale_completion(cx.editor);
         let inserting = cx.editor.mode() == Mode::Insert;
         if inserting && !command.preserves_completion() {
             self.accept_completion(&mut cx);
         }
         let (count, register) = (cx.count, cx.register);
-        if self.execute_command(&mut cx, command) && inserting {
+        if self.execute_command(&mut cx, command) && inserting && !self.in_sequence {
             self.record_insert_event(InsertEvent::Command {
                 command: command.clone(),
                 count,
@@ -269,7 +294,7 @@ impl EditorView {
         view.ensure_cursor_in_view(doc, config.scroll.padding);
 
         // Leaving insert mode commits the whole insertion as a single undo step.
-        if mode != Mode::Insert {
+        if mode != Mode::Insert && !self.in_sequence {
             cx.editor.commit_changes();
         }
         EventResult::Consumed(cx.take_callback())

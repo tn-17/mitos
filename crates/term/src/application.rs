@@ -27,6 +27,8 @@ mod startup;
 pub(crate) use draft_policy::{recover_policy, DraftAccess};
 pub(crate) use drafts::recover;
 pub use headless::{Headless, PendingEvent, Profile};
+#[cfg(unix)]
+pub use interactive::run_interactive_shell;
 
 use crate::{
     compositor::{self, Compositor},

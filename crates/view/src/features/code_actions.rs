@@ -39,15 +39,17 @@ impl Context {
 /// An owned provider aggregation. Dropping it releases in-flight LSP requests.
 pub struct CodeActionsTask {
     context: Context,
-    future: BoxFuture<'static, Vec<Action>>,
+    future: BoxFuture<'static, (Vec<Action>, Vec<String>)>,
 }
 
 impl CodeActionsTask {
     pub async fn run(self) -> Option<CodeActionsUpdate> {
-        let actions = cancelable_future(self.future, self.context.target.cancel_handle()).await?;
+        let (actions, errors) =
+            cancelable_future(self.future, self.context.target.cancel_handle()).await?;
         Some(CodeActionsUpdate {
             context: self.context,
             actions,
+            errors,
         })
     }
 }
@@ -56,6 +58,7 @@ impl CodeActionsTask {
 pub struct CodeActionsUpdate {
     context: Context,
     actions: Vec<Action>,
+    pub errors: Vec<String>,
 }
 
 impl CodeActionsUpdate {
@@ -77,7 +80,9 @@ impl CodeActionsUpdate {
             .actions
             .into_iter()
             .filter(move |action| match &action.kind {
-                ActionKind::Custom(_) => false,
+                ActionKind::Custom(_) | ActionKind::Command(..) | ActionKind::Persistent(_) => {
+                    false
+                }
                 ActionKind::Local(_) => true,
                 ActionKind::Lsp(origin, id, items) => {
                     let Some(server) = provider(editor, origin, *id) else {
@@ -158,7 +163,9 @@ impl TextAction {
                 Some(resolve_actions(server, items))
             }
             ActionKind::Local(_) => None,
-            ActionKind::Custom(_) => unreachable!(),
+            ActionKind::Custom(_) | ActionKind::Command(..) | ActionKind::Persistent(_) => {
+                unreachable!()
+            }
         };
         let action = self.clone();
         Ok(async move {
@@ -195,7 +202,9 @@ impl ResolvedTextAction {
                 let server = provider(editor, origin, *id).context(STALE)?;
                 editor.apply_workspace_edit_in_root(server.offset_encoding(), self.edits, root)
             }
-            ActionKind::Custom(_) => unreachable!(),
+            ActionKind::Custom(_) | ActionKind::Command(..) | ActionKind::Persistent(_) => {
+                unreachable!()
+            }
         }
     }
 }
@@ -210,8 +219,7 @@ impl Editor {
         let spelling = self.spelling_actions();
         let (view, doc) = crate::current!(self);
         let action_context = LspActionContext::new(doc);
-        let mut providers: FuturesUnordered<BoxFuture<'static, anyhow::Result<Vec<Action>>>> =
-            FuturesUnordered::new();
+        let mut providers = FuturesUnordered::new();
         if lsp_enabled {
             let documentation: Vec<_> = doc
                 .language_servers_with_feature(language_config::LanguageServerFeature::CodeAction)
@@ -234,14 +242,24 @@ impl Editor {
             providers.push(
                 async move {
                     let mut responses = Vec::new();
+                    let mut failed = std::collections::HashSet::new();
+                    let mut errors = Vec::new();
                     while let Some((selection, server, result)) = requests.next().await {
                         match result {
                             Ok(items) => {
                                 responses.push((selection, server, items.unwrap_or_default()))
                             }
-                            Err(error) => log::error!("while gathering code actions: {error}"),
+                            Err(error) => {
+                                if failed.insert(server) {
+                                    errors.push(format!(
+                                        "Code actions from server {server}: {error}"
+                                    ));
+                                }
+                            }
                         }
                     }
+                    // A failed selection is not an empty reply. Never offer a partial batch.
+                    responses.retain(|(_, id, _)| !failed.contains(id));
                     // Prefer the primary selection's representative, independent of reply order.
                     responses.sort_by_key(|(selection, ..)| (*selection != primary, *selection));
                     let documentation: Vec<_> = documentation
@@ -275,12 +293,20 @@ impl Editor {
                         .collect();
                     let mut actions = group_lsp_actions(action_context, primary, responses);
                     actions.extend(documentation);
-                    Ok(actions)
+                    (actions, errors)
                 }
                 .boxed(),
             );
         }
-        providers.push(spelling.boxed());
+        providers.push(
+            async move {
+                match spelling.await {
+                    Ok(actions) => (actions, Vec::new()),
+                    Err(error) => (Vec::new(), vec![format!("Spelling actions: {error}")]),
+                }
+            }
+            .boxed(),
+        );
         let cancel = doc
             .view_state_mut(view.id)
             .code_actions
@@ -296,14 +322,16 @@ impl Editor {
             context,
             future: async move {
                 let mut actions = conflicts;
-                while let Some(result) = providers.next().await {
-                    match result {
-                        Ok(items) => actions.extend(items),
-                        Err(error) => log::error!("while gathering code actions: {error}"),
+                let mut errors = Vec::new();
+                while let Some((items, failures)) = providers.next().await {
+                    actions.extend(items);
+                    for error in failures {
+                        log::error!("{error}");
+                        errors.push(error);
                     }
                 }
                 actions.sort_by_key(|action| std::cmp::Reverse(action.priority));
-                actions
+                (actions, errors)
             }
             .boxed(),
         }
@@ -369,12 +397,13 @@ fn group_lsp_actions(
         }
     }
     for (server, entries) in groups {
+        let representative = entries[0].0;
+        let first = actions.len();
         let mut seen = std::collections::HashSet::new();
         if entries
             .iter()
             .any(|(selection, _)| !seen.insert(*selection))
         {
-            let representative = entries[0].0;
             actions.extend(
                 entries
                     .into_iter()
@@ -393,6 +422,11 @@ fn group_lsp_actions(
                 server,
                 entries.into_iter().map(|(_, action)| action).collect(),
             ));
+        }
+        if representative != primary {
+            for action in &mut actions[first..] {
+                action.primary = false;
+            }
         }
     }
     actions
@@ -441,6 +475,41 @@ pub(crate) fn register_hooks(events: &event::EventHub) {
 mod tests {
     use super::matching_documentation;
     use lsp_client::lsp;
+
+    #[tokio::test]
+    async fn ambiguous_secondary_actions_preserve_only_the_primary_representative() {
+        use crate::action::{LspActionContext, ReviewAction};
+        let (editor, _store) = crate::editor::tests::editor("#[|a]#bc\n");
+        let context = LspActionContext::new(crate::doc!(editor));
+        let server = Default::default();
+        let fix = |index| {
+            lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                title: "Fix".into(),
+                data: Some(serde_json::json!(index)),
+                ..Default::default()
+            })
+        };
+        let mut actions = super::group_lsp_actions(
+            context,
+            2,
+            vec![
+                (2, server, vec![fix(2)]),
+                (0, server, vec![fix(0)]),
+                (1, server, vec![fix(1), fix(1)]),
+            ],
+        );
+        assert_eq!(actions.len(), 1);
+        let Some(ReviewAction::Lsp {
+            items,
+            primary: true,
+            ..
+        }) = actions.remove(0).into_review()
+        else {
+            panic!("expected primary action")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].data, Some(serde_json::json!(2)));
+    }
 
     #[test]
     fn documentation_selects_one_closest_ancestor_and_respects_kind_boundaries() {

@@ -28,6 +28,8 @@ struct State {
 pub struct AutoSaveHandler {
     state: Arc<State>,
     events: Sender<AutoSaveEvent>,
+    // Unlike the edit debounce, this permit lasts through subsequent typing.
+    policy: Arc<()>,
 }
 
 /// Documents can schedule work without keeping a closed editor's callback queue alive.
@@ -54,7 +56,15 @@ impl AutoSaveHandler {
             generation: 0,
         }
         .spawn();
-        Self { state, events }
+        Self {
+            state,
+            events,
+            policy: Arc::new(()),
+        }
+    }
+
+    pub(crate) fn permit(&self) -> Weak<()> {
+        Arc::downgrade(&self.policy)
     }
 
     pub(crate) fn trigger(&self) -> AutoSaveTrigger {
@@ -181,8 +191,12 @@ pub(crate) fn register_hooks(events: &event::EventHub, hooks: crate::handlers::D
         Ok(())
     });
     register_hook!(events => move |event: &mut ConfigDidChange<'_>| {
-        if !event.new.files.auto_save.after_delay.enable {
-            event.editor.handlers.auto_save.cancel();
+        if event.old.files.auto_save != event.new.files.auto_save {
+            let handler = &mut event.editor.handlers.auto_save;
+            handler.policy = Arc::new(());
+            if event.old.files.auto_save.after_delay != event.new.files.auto_save.after_delay {
+                handler.cancel();
+            }
         }
         Ok(())
     });

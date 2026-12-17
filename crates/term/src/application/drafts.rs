@@ -764,6 +764,10 @@ impl DraftReview {
                 [(0, base.len_chars(), Some(self.text().into()))].into_iter(),
             );
             editor.apply_document_changes(id, version, changes.changes())?;
+            editor
+                .document_mut(id)
+                .expect("recovered buffer is still open")
+                .mark_recovered();
             for (view, saved) in panes {
                 let doc = editor
                     .document_mut(id)

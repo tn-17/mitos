@@ -280,6 +280,23 @@ impl Headless {
         })
     }
 
+    /// Apply host-approved arguments without reparsing their contents as
+    /// commands or shell expansions. The host owns the target freshness check.
+    pub fn execute_expanded(
+        &mut self,
+        command: &crate::commands::TypableCommand,
+        args: command_line::Args,
+    ) {
+        self.dispatch_input(|compositor, cx| {
+            match crate::commands::execute_expanded(cx, command, args) {
+                Ok(Some(callback)) => callback(compositor, cx),
+                Ok(None) => (),
+                Err(error) => cx.editor.set_error(|| error.to_string()),
+            }
+            true
+        });
+    }
+
     fn dispatch_input(
         &mut self,
         input: impl FnOnce(&mut Compositor, &mut Context) -> bool,
@@ -407,6 +424,10 @@ impl Headless {
                 update,
             ),
             EditorEvent::ConfigEvent(_) => return false,
+            EditorEvent::ServerCommand(..) => {
+                self.editor
+                    .set_error(|| "Server command requires host approval");
+            }
             EditorEvent::LanguageServerMessage((id, call)) => {
                 self.handle_language_server_message(call, id).await;
             }

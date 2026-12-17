@@ -109,7 +109,12 @@ impl Profile {
         let mut config = Config::host_config(user, local, keymap)
             .map_err(|e| anyhow!("Failed to load Mitos settings: {e}"))?;
         config.terminal.true_color = true;
-        config.editor.format.on_save = false;
+        if !status.is_trusted() {
+            config.editor.format.on_save = false;
+            config.editor.files.auto_save = Default::default();
+            config.editor.files.persistent_undo = false;
+            config.editor.files.editor_config = false;
+        }
         config.editor.lsp.enable &= trust.query(&root, TrustQuery::Lsp).is_trusted();
 
         let mut snippets = snippets::Resources::default();
@@ -121,6 +126,14 @@ impl Profile {
             root.join(".mitos"),
             entry_path(&store, &root),
         ];
+        if config.editor.files.editor_config {
+            let path = root.join(".editorconfig");
+            if path.symlink_metadata().is_ok_and(|m| m.is_file())
+                || path.try_exists().is_ok_and(|exists| !exists)
+            {
+                paths.push(path);
+            }
+        }
         let mut theme_dirs = vec![loader::config_dir()];
         theme_dirs.extend_from_slice(loader::runtime_dirs());
         paths.extend(theme_dirs.iter().map(|dir| dir.join("themes")));
@@ -265,6 +278,28 @@ mod tests {
             assert_eq!(config.editor.restore_session, restore);
             assert_eq!(config.editor.files.recover_unsaved, recover);
             assert_eq!(config.editor.text_width, 95);
+        }
+    }
+
+    #[test]
+    fn project_cannot_enable_writes_or_turn_off_user_policy() {
+        let layer = |source| ConfigRaw::host_layer(source).unwrap();
+        let enabled = "[editor]\nauto-save = true\nauto-format = true\nfiles.persistent-undo = true\neditor-config = true";
+        let disabled = enabled.replace("true", "false");
+        let defaults = Config::host_config(layer(""), layer(enabled), Some(enabled)).unwrap();
+        assert!(!defaults.editor.files.auto_save.focus_lost);
+        assert!(!defaults.editor.format.on_save);
+        assert!(!defaults.editor.files.persistent_undo);
+        assert!(!defaults.editor.files.save.insert_final_newline);
+        for (user, local, expected) in [
+            (enabled, disabled.as_str(), true),
+            (&disabled, enabled, false),
+        ] {
+            let config = Config::host_config(layer(user), layer(local), Some(local)).unwrap();
+            assert_eq!(config.editor.files.auto_save.focus_lost, expected);
+            assert_eq!(config.editor.files.persistent_undo, expected);
+            assert_eq!(config.editor.files.editor_config, expected);
+            assert_eq!(config.editor.format.on_save, expected);
         }
     }
 

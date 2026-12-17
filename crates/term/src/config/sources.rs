@@ -137,7 +137,10 @@ impl Config {
         mut local: ConfigRaw,
         keymap: Option<&str>,
     ) -> Result<Self, ConfigLoadError> {
-        if let Some(editor) = local.editor.as_mut().and_then(toml::Value::as_table_mut) {
+        if let Some(editor) = local.editor.as_mut() {
+            let editor = editor.as_table_mut().ok_or_else(|| {
+                ConfigLoadError::BadConfig(serde::de::Error::custom("expected table for `editor`"))
+            })?;
             editor.remove("workspace-trust");
             // Host persistence is a user decision, even in trusted projects.
             editor.remove("restore-session");
@@ -151,10 +154,42 @@ impl Config {
                 })?;
                 // settings_from_sources strips recover-unsaved for all frontends.
                 files.remove("recover_unsaved");
+                for key in [
+                    "persistent-undo",
+                    "persistent_undo",
+                    "auto-save",
+                    "auto_save",
+                    "editor-config",
+                    "editor_config",
+                ] {
+                    files.remove(key);
+                }
             }
         }
+        // Unlike a terminal session, a host must opt into running external
+        // formatters and changing unterminated files. Migration has already
+        // expanded legacy flat settings into their canonical tables.
+        let on_save = global
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.get("format"))
+            .and_then(|format| format.get("on-save"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let explicit_newline = [&global, &local].iter().any(|layer| {
+            layer
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.get("files"))
+                .and_then(|files| files.get("save"))
+                .and_then(|save| save.get("insert-final-newline"))
+                .is_some()
+        });
         let overlay = keymap.map(parse_source).transpose()?.unwrap_or_default();
-        Self::compose(global, local, Some(overlay))
+        let mut config = Self::compose(global, local, Some(overlay))?;
+        config.editor.format.on_save = on_save;
+        config.editor.files.save.insert_final_newline &= explicit_newline;
+        Ok(config)
     }
 
     fn compose(

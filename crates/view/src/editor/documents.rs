@@ -56,7 +56,14 @@ impl FileLoader {
         initial_line: Option<&str>,
         cancel: Option<&event::TaskHandle>,
     ) -> Result<LoadedFile, DocumentOpenError> {
-        let contents = FileContents::read(path, None, &self.config, initial_line, cancel)?;
+        let contents = FileContents::read(
+            path,
+            None,
+            &self.config,
+            initial_line,
+            cancel,
+            self.trust.language_session_root(),
+        )?;
         if cancel.is_some_and(event::TaskHandle::is_canceled) {
             return Err(io::Error::other("File open cancelled").into());
         }
@@ -228,6 +235,7 @@ impl Editor {
         let id = self.documents.insert(doc);
         let doc = self.documents.get_mut(&id).unwrap();
         self.handlers.attach_document(doc);
+        doc.set_session_root(self.workspace_trust.language_session_root());
         doc.breakpoint_source = doc.path().map(|path| self.debugger.breakpoint_source(path));
         doc.breakpoint_saved_text = doc.path().map(|_| doc.text().clone());
         if let Some(path) = doc.path()
@@ -382,6 +390,7 @@ impl Editor {
         if !document.is_binary()
             && let Some(store) = &self.undo_store
             && let Some(path) = document.path()
+            && self.permits_undo(path)
             && let Some(history) = store.load(path, document.text())
         {
             if document.buffer.restore_undo(history) {
@@ -410,7 +419,22 @@ impl Editor {
 
     /// Set up persistent undo for a frontend before it opens any documents.
     pub fn enable_persistent_undo(&mut self, directory: &Path) {
-        self.undo_store = Some(super::persistent_undo::UndoStore::new(directory));
+        self.undo_store = Some(std::sync::Arc::new(super::persistent_undo::UndoStore::new(
+            directory,
+        )));
+    }
+
+    /// Stop consulting the disk store without discarding edits or live undo history.
+    pub fn disable_persistent_undo(&mut self) {
+        self.undo_store = None;
+    }
+
+    pub(super) fn permits_undo(&self, path: &Path) -> bool {
+        self.workspace_trust
+            .language_session_root()
+            .is_none_or(|root| {
+                crate::save::in_session(root, path) && crate::save::trusted(&self.workspace_trust)
+            })
     }
 
     pub fn close(&mut self, id: ViewId) {

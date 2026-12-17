@@ -368,15 +368,8 @@ pub fn accept(editor: &mut Editor) -> Option<AppliedInlineCompletion> {
         return None;
     }
     // The server may attach a command to record acceptance.
-    if let Some(command) = completion.command
-        && let Some(server) = editor.language_server_by_id(completion.server)
-        && let Some(future) = server.command(command)
-    {
-        tokio::spawn(async move {
-            if let Err(err) = future.await {
-                log::error!("inline completion command failed: {err}");
-            }
-        });
+    if let Some(command) = completion.command {
+        editor.execute_lsp_command(command, completion.server);
     }
     Some(AppliedInlineCompletion {
         cursor: original_cursor,

@@ -74,6 +74,9 @@ where
 #[path = "interactive/windows.rs"]
 mod process;
 
+#[cfg(unix)]
+pub use process::run_interactive_shell;
+
 #[cfg(not(windows))]
 mod process {
     use anyhow::{ensure, Context};
@@ -126,7 +129,17 @@ mod process {
     }
 
     pub(super) async fn run(
+        command: tokio::process::Command,
+    ) -> anyhow::Result<std::process::Output> {
+        run_interactive_shell(command, usize::MAX).await
+    }
+
+    /// Give a shell the caller's controlling terminal for stdin and stderr.
+    /// Reserve stdout for expansion, failing rather than returning a partial
+    /// result above `limit` bytes. Drop the future to cancel the process group.
+    pub async fn run_interactive_shell(
         mut command: tokio::process::Command,
+        limit: usize,
     ) -> anyhow::Result<std::process::Output> {
         use std::os::unix::process::CommandExt;
 
@@ -156,11 +169,22 @@ mod process {
             command.pre_exec(move || foreground(fd, libc::getpid()));
         }
         let mut child_signals = signal_hook_tokio::Signals::new([libc::SIGCHLD])?;
-        let child = command
+        let mut child = command
             .spawn()
             .context("Could not start interactive shell")?;
         let group = ProcessGroup(child.id().expect("spawned child has an id") as libc::pid_t);
-        let output = child.wait_with_output();
+        let stdout = child.stdout.take().expect("piped interactive shell stdout");
+        let output = async {
+            let (status, stdout) = tokio::try_join!(
+                async { Ok::<_, anyhow::Error>(child.wait().await?) },
+                read_stdout(stdout, limit),
+            )?;
+            Ok::<_, anyhow::Error>(std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            })
+        };
         tokio::pin!(output);
         let result = loop {
             tokio::select! {
@@ -181,6 +205,36 @@ mod process {
         };
         drop(group);
         drop(terminal);
-        Ok(result?)
+        result
+    }
+
+    async fn read_stdout(
+        stdout: impl tokio::io::AsyncRead,
+        limit: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let reader = stdout.take((limit as u64).saturating_add(1));
+        tokio::pin!(reader);
+        reader.read_to_end(&mut bytes).await?;
+        ensure!(
+            bytes.len() <= limit,
+            "Interactive shell output exceeds {limit} bytes"
+        );
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn rejects_overflow_without_waiting_for_eof() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(8);
+        writer.write_all(b"abcde").await.unwrap();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_stdout(reader, 4))
+                .await
+                .unwrap();
+        assert!(result.is_err());
+        assert_eq!(read_stdout(&b"a\0\r\n"[..], 4).await.unwrap(), b"a\0\r\n");
     }
 }

@@ -98,7 +98,7 @@ pub struct Editor {
     pub tree: Tree,
     pub documents: Documents,
     file_history: Option<file_history::FileHistory>,
-    undo_store: Option<persistent_undo::UndoStore>,
+    undo_store: Option<Arc<persistent_undo::UndoStore>>,
 
     writes: WriteQueue,
     saves: crate::save::Operations,
@@ -170,6 +170,7 @@ pub enum EditorEvent {
     Navigation(crate::features::navigation::NavigationUpdate),
     Completion(crate::features::completion::CompletionUpdate),
     LanguageServerMessage((LanguageServerId, Call)),
+    ServerCommand(LanguageServerId, crate::handlers::lsp::ServerCommand),
     DebuggerEvent((DebugAdapterId, dap::ClientEvent)),
     IdleTimer,
     Redraw,
@@ -517,13 +518,13 @@ impl Editor {
         path: Option<P>,
         force: bool,
     ) -> anyhow::Result<()> {
-        self.save_with_activity(doc_id, path.map(Into::into), force, false, None)
+        self.save_with_activity(doc_id, path.map(Into::into), force, false, None, None)
     }
 
     /// Queue an exact snapshot for a new destination. Never replace the leaf,
     /// even if it appeared after the host selected this path.
     pub fn save_as_new(&mut self, doc_id: DocumentId, path: PathBuf) -> anyhow::Result<()> {
-        self.save_with_activity(doc_id, Some(path), false, true, None)
+        self.save_with_activity(doc_id, Some(path), false, true, None, None)
     }
 
     pub(crate) fn save_with_activity(
@@ -533,6 +534,7 @@ impl Editor {
         force: bool,
         require_new: bool,
         activity: Option<crate::activity::ActivityGuard>,
+        auto_permit: Option<std::sync::Weak<()>>,
     ) -> anyhow::Result<()> {
         let target = path
             .as_deref()
@@ -541,7 +543,12 @@ impl Editor {
             !target.is_some_and(|path| self.file_writes_blocked(path)),
             "File is being changed by another operation; try saving again when it finishes"
         );
-        let undo_store = self.undo_store.clone();
+        let undo_store = self
+            .undo_store
+            .as_ref()
+            .filter(|_| target.is_some_and(|path| self.permits_undo(path)))
+            .map(Arc::downgrade);
+        let auto = auto_permit.map(|permit| (permit, self.workspace_trust.clone()));
         let doc = doc_mut!(self, &doc_id);
         let undo = undo_store.and_then(|store| Some((store, doc.buffer.undo_snapshot()?)));
         // the path that will be written: the override, else the document's own path
@@ -561,7 +568,7 @@ impl Editor {
             })
             .collect();
         let created = save_path.as_ref().is_some_and(|path| !path.exists());
-        let doc_save_future = doc.save_impl(path, force, require_new)?;
+        let doc_save_future = doc.save_impl(path, force, require_new, auto)?;
 
         // When a file is written to, notify the file event handler, unless the
         // watcher already covers it, in which case filesentry reports the write.
@@ -572,7 +579,9 @@ impl Editor {
         let future = async move {
             let _activity = activity;
             let res = doc_save_future.await;
-            if let (Ok(event), Some((store, history))) = (&res, undo) {
+            if let (Ok(event), Some((store, history))) = (&res, undo)
+                && let Some(store) = store.upgrade()
+            {
                 let path = event.path.clone();
                 let text = event.text.clone();
                 let time = event.save_time;

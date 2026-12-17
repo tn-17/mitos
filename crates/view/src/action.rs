@@ -3,7 +3,10 @@ use std::{
     collections::HashSet,
     fmt,
     future::Future,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
 };
 
 use editor_core::Uri;
@@ -28,13 +31,32 @@ pub struct Action {
     llm_generated: bool,
     /// Sort key; higher priority actions are shown first. See `lsp_code_action_priority`.
     pub priority: u8,
+    // A lazy secondary-only action must not acquire a command on resolve.
+    pub(crate) primary: bool,
     pub(crate) kind: ActionKind,
 }
 
+type Run = Box<dyn Fn(&mut Editor) -> anyhow::Result<()> + Send + Sync>;
+
 pub(crate) enum ActionKind {
     Custom(Box<dyn Fn(&mut Editor) + Send + Sync>),
-    Local(Box<dyn Fn(&mut Editor) -> anyhow::Result<()> + Send + Sync>),
+    Local(Run),
+    Persistent(Run),
+    Command(LspActionContext, LanguageServerId, lsp::Command),
     Lsp(LspActionContext, LanguageServerId, Vec<lsp::CodeAction>),
+}
+
+/// A reviewing frontend must see commands and workspace edits before accepting them.
+/// Never expose opaque custom callbacks as safe local actions.
+pub enum ReviewAction {
+    Local(Run),
+    Persistent(Run),
+    Command(LanguageServerId, lsp::Command),
+    Lsp {
+        server: LanguageServerId,
+        items: Vec<lsp::CodeAction>,
+        primary: bool,
+    },
 }
 
 impl fmt::Debug for Action {
@@ -57,6 +79,7 @@ impl Action {
             tooltip: None,
             llm_generated: false,
             priority,
+            primary: true,
             kind: ActionKind::Custom(Box::new(action)),
         }
     }
@@ -72,8 +95,38 @@ impl Action {
             tooltip: None,
             llm_generated: false,
             priority,
+            primary: true,
             kind: ActionKind::Local(Box::new(action)),
         }
+    }
+
+    pub(crate) fn persistent(
+        title: String,
+        priority: u8,
+        action: impl Fn(&mut Editor) -> anyhow::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            tooltip: None,
+            llm_generated: false,
+            priority,
+            primary: true,
+            kind: ActionKind::Persistent(Box::new(action)),
+        }
+    }
+
+    pub fn into_review(self) -> Option<ReviewAction> {
+        Some(match self.kind {
+            ActionKind::Local(run) => ReviewAction::Local(run),
+            ActionKind::Persistent(run) => ReviewAction::Persistent(run),
+            ActionKind::Command(_, id, command) => ReviewAction::Command(id, command),
+            ActionKind::Lsp(_, server, items) => ReviewAction::Lsp {
+                server,
+                items,
+                primary: self.primary,
+            },
+            ActionKind::Custom(_) => return None,
+        })
     }
 
     pub fn title(&self) -> &str {
@@ -88,16 +141,17 @@ impl Action {
         self.llm_generated
     }
 
-    fn with_lsp_details(mut self, tooltip: Option<String>, llm_generated: bool) -> Self {
-        self.tooltip = tooltip;
-        self.llm_generated = llm_generated;
-        self
-    }
-
     pub fn execute(&self, editor: &mut Editor) {
         match &self.kind {
             ActionKind::Custom(run) => run(editor),
-            ActionKind::Local(run) => {
+            ActionKind::Command(context, id, command) => {
+                if context.is_current(editor, *id) {
+                    editor.execute_lsp_command(command.clone(), *id);
+                } else {
+                    editor.set_error(|| "Code action is no longer current");
+                }
+            }
+            ActionKind::Local(run) | ActionKind::Persistent(run) => {
                 if let Err(error) = run(editor) {
                     editor.set_error(|| error.to_string());
                 }
@@ -108,7 +162,7 @@ impl Action {
                     return;
                 }
                 if let [action] = actions.as_slice() {
-                    execute_single(editor, context, *server_id, action);
+                    execute_single(editor, context, *server_id, action, self.primary);
                 } else {
                     execute_batch(editor, context, *server_id, actions);
                 }
@@ -141,6 +195,7 @@ impl Action {
             tooltip: None,
             llm_generated,
             priority,
+            primary: false,
             kind: ActionKind::Lsp(context, server_id, actions),
         }
     }
@@ -168,19 +223,20 @@ impl Action {
         };
 
         match action {
-            CodeActionOrCommand::Command(command) => Self::new(title, priority, move |editor| {
-                if !context.is_current(editor, server_id) {
-                    editor.set_error(|| "Code action is no longer current");
-                    return;
-                }
-                editor.execute_lsp_command(command.clone(), server_id);
-            })
-            .with_lsp_details(tooltip, llm_generated),
+            CodeActionOrCommand::Command(command) => Self {
+                title: title.into(),
+                tooltip,
+                llm_generated,
+                priority,
+                primary: true,
+                kind: ActionKind::Command(context, server_id, command),
+            },
             CodeActionOrCommand::CodeAction(action) => Self {
                 title: title.into(),
                 tooltip,
                 llm_generated,
                 priority,
+                primary: true,
                 kind: ActionKind::Lsp(context, server_id, vec![action]),
             },
         }
@@ -192,6 +248,7 @@ fn execute_single(
     context: &LspActionContext,
     server_id: LanguageServerId,
     action: &lsp::CodeAction,
+    primary: bool,
 ) {
     if action.disabled.is_some() {
         return;
@@ -215,6 +272,9 @@ fn execute_single(
                     return;
                 }
                 match result {
+                    Ok(action) if !primary && action.command.is_some() => {
+                        editor.set_error(|| "Commands require the primary selection");
+                    }
                     Ok(action) => apply_lsp_action(editor, server_id, &action, context),
                     Err(err) => {
                         editor.set_error(|| format!("Failed to resolve code action: {err}"))
@@ -361,6 +421,98 @@ impl LspActionContext {
                             .map(|language| language.language_id.as_str())
                     && doc.supports_language_server(server_id)
             })
+    }
+}
+
+/// Bind a host review to the originating selection, even if the user moves
+/// away and back before a deferred command reaches the frontend.
+pub struct ActionOrigin {
+    context: LspActionContext,
+    owner: crate::callbacks::EditorCallbackSender,
+    view: crate::ViewId,
+    selection: editor_core::Selection,
+    stale: Arc<AtomicBool>,
+    _hooks: [event::HookRegistration; 4],
+}
+
+impl fmt::Debug for ActionOrigin {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("ActionOrigin")
+            .field("view", &self.view)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ActionOrigin {
+    pub fn capture(editor: &Editor) -> Arc<Self> {
+        use crate::events::{
+            ConfigDidChange, DocumentFocusLost, ModeDidChange, SelectionDidChange,
+        };
+        let (view, doc) = crate::current_ref!(editor);
+        let id = doc.id();
+        let view = view.id;
+        let stale = Arc::new(AtomicBool::new(false));
+        let (selected, configured, focused, mode) =
+            (stale.clone(), stale.clone(), stale.clone(), stale.clone());
+        let events = doc.events();
+        let hooks = [
+            event::register_owned_hook!(events => move |e: &mut SelectionDidChange<'_>| {
+                if e.doc.id() == id && e.view == view {
+                    selected.store(true, Ordering::Release);
+                }
+                Ok(())
+            }),
+            event::register_owned_hook!(events => move |_event: &mut ConfigDidChange<'_>| {
+                configured.store(true, Ordering::Release);
+                Ok(())
+            }),
+            event::register_owned_hook!(events => move |e: &mut DocumentFocusLost<'_>| {
+                if e.doc == id {
+                    focused.store(true, Ordering::Release);
+                }
+                Ok(())
+            }),
+            event::register_owned_hook!(events => move |_event: &mut ModeDidChange<'_>| {
+                mode.store(true, Ordering::Release);
+                Ok(())
+            }),
+        ];
+        Arc::new(Self {
+            context: LspActionContext::new(doc),
+            owner: editor.callback_sender().clone(),
+            view,
+            selection: doc.selection(view).clone(),
+            stale,
+            _hooks: hooks,
+        })
+    }
+
+    pub fn is_current(&self, editor: &Editor) -> bool {
+        let (view, doc) = crate::current_ref!(editor);
+        !self.stale.load(Ordering::Acquire)
+            && self.owner.same_destination(editor.callback_sender())
+            && view.id == self.view
+            && doc.id() == self.context.0.doc
+            && self.context.0.buffer.is_current(&doc.buffer)
+            && doc.uri() == self.context.0.uri
+            && doc.language_name() == self.context.0.language.as_deref()
+            && doc.try_selection(self.view) == Some(&self.selection)
+    }
+
+    pub fn provider<'a>(
+        &self,
+        editor: &'a Editor,
+        id: LanguageServerId,
+    ) -> Option<&'a lsp_client::Client> {
+        if !editor.config().lsp.enable
+            || !self.is_current(editor)
+            || !self.context.is_current(editor, id)
+        {
+            return None;
+        }
+        editor
+            .language_server_by_id(id)
+            .filter(|client| client.is_initialized())
     }
 }
 
