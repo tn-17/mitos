@@ -955,6 +955,48 @@ impl<K: Key, P: Pane<K>> Tree<K, P> {
         true
     }
 
+    /// Root of the visible layout. A lone child needs no enclosing split.
+    pub fn layout_root(&self) -> Option<K> {
+        match self.container_ref(self.root).children.as_slice() {
+            [] => None,
+            [only] => Some(only.id),
+            _ => Some(self.root),
+        }
+    }
+
+    /// Borrow a split's direction and children in display order, with their
+    /// relative weights. Pane and removed keys have no children.
+    pub fn split_children(
+        &self,
+        id: K,
+    ) -> Option<(Layout, impl ExactSizeIterator<Item = (K, u32)> + '_)> {
+        let Content::Container(group) = &self.nodes.get(id)?.content else {
+            return None;
+        };
+        Some((group.layout, group.children.iter().map(|c| (c.id, c.weight))))
+    }
+
+    /// Apply a frontend's divider drag without moving focus. Reject removed
+    /// groups, mismatched child counts and invalid weights atomically.
+    pub fn set_split_weights(&mut self, id: K, weights: &[u32]) -> bool {
+        let Some(Node {
+            content: Content::Container(group),
+            ..
+        }) = self.nodes.get_mut(id)
+        else {
+            return false;
+        };
+        if weights.len() != group.children.len() || weights.len() < 2 || weights.contains(&0) {
+            return false;
+        }
+        for (child, &weight) in group.children.iter_mut().zip(weights) {
+            child.weight = weight;
+        }
+        group.manually_sized = true;
+        self.recalculate();
+        true
+    }
+
     /// Capture split proportions without copying pane contents or geometry.
     pub fn split_sizes(&self) -> SplitSizes<K> {
         SplitSizes {
@@ -1374,6 +1416,28 @@ mod test {
         fn set_area(&mut self, area: Rect) {
             self.area = area;
         }
+    }
+
+    #[test]
+    fn resize_nested_split_without_changing_focus() {
+        let mut tree = Tree::new(Rect::new(0, 0, 120, 80));
+        let pane = || TestPane::new(ContentId::default());
+        let left = tree.insert(pane());
+        let top = tree.split(pane(), Layout::Vertical);
+        let bottom = tree.split(pane(), Layout::Horizontal);
+        tree.set_focus(left);
+        let root = tree.layout_root().unwrap();
+        let group = tree.split_children(root).unwrap().1.last().unwrap().0;
+        assert!(tree.set_split_weights(group, &[1, 3]));
+        assert_eq!(tree.focus(), left);
+        assert_eq!(tree.get(top).area.height, 20);
+        assert_eq!(tree.get(bottom).area.height, 60);
+        assert!(!tree.set_split_weights(group, &[3, 0]));
+        assert_eq!(tree.get(top).area.height, 20);
+        tree.equalize();
+        assert_eq!(tree.get(top).area.height, 40);
+        tree.remove(bottom);
+        assert!(!tree.set_split_weights(group, &[1, 2]));
     }
 
     #[test]

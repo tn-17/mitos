@@ -664,6 +664,15 @@ impl Editor {
         }
     }
 
+    /// Resize a split group by child weights, preserving the active view.
+    pub fn set_split_weights(&mut self, id: ViewId, weights: &[u32]) -> bool {
+        if !self.tree.set_split_weights(id, weights) {
+            return false;
+        }
+        self._refresh();
+        true
+    }
+
     /// Restore split proportions after cancelling an interactive resize.
     pub fn restore_split_sizes(&mut self, sizes: tree::SplitSizes) {
         self.tree.restore_split_sizes(sizes);

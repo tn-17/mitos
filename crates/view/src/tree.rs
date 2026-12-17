@@ -107,6 +107,18 @@ impl Tree {
     pub fn swap_split_in_direction(&mut self, direction: Direction) -> Option<()> {
         self.layout.swap_split_in_direction(direction)
     }
+    pub fn layout_root(&self) -> Option<ViewId> {
+        self.layout.layout_root()
+    }
+    pub fn split_children(
+        &self,
+        id: ViewId,
+    ) -> Option<(Layout, impl ExactSizeIterator<Item = (ViewId, u32)> + '_)> {
+        self.layout.split_children(id)
+    }
+    pub(crate) fn set_split_weights(&mut self, id: ViewId, weights: &[u32]) -> bool {
+        self.layout.set_split_weights(id, weights)
+    }
     pub fn split_sizes(&self) -> SplitSizes {
         self.layout.split_sizes()
     }
