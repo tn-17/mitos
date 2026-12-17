@@ -17,7 +17,7 @@ use editor_core::Selection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use view::{
-    editor::{Action, TextPosition, ViewSnapshot},
+    editor::{Action, SelectionSnapshot, TextPosition, ViewSnapshot},
     events::EditorWillExit,
     quicklist::{QuicklistEntry, QuicklistPosition, QuicklistTarget},
     tree::LayoutSnapshot,
@@ -34,6 +34,7 @@ pub(super) struct SessionStore {
 pub(super) struct SessionHook {
     _registration: event::HookRegistration,
     save_failed: Arc<AtomicBool>,
+    pub(super) initial_quicklist: u64,
 }
 
 impl SessionHook {
@@ -75,6 +76,8 @@ struct FileState {
     path: OsString,
     #[serde(flatten)]
     cursor: TextPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<SelectionSnapshot>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -156,26 +159,21 @@ impl SessionStore {
     }
 
     pub(super) fn bind(self, editor: &Editor) -> SessionHook {
+        self.bind_with_checkpoint(editor, None)
+    }
+
+    pub(super) fn bind_with_checkpoint(
+        self,
+        editor: &Editor,
+        checkpoint: Option<Self>,
+    ) -> SessionHook {
         let initial_quicklist = editor.quicklist.revision();
         let save_failed = Arc::new(AtomicBool::new(false));
         let failed = save_failed.clone();
         let registration = editor
             .events()
             .register_owned_hook::<EditorWillExit>(Box::new(move |event| {
-                let mut session = self.capture(event.editor);
-                if session.files.is_empty() {
-                    if session.quicklist.is_empty()
-                        && event.editor.quicklist.revision() == initial_quicklist
-                    {
-                        return Ok(());
-                    }
-                    // A quicklist edit in a scratch pane must not erase the saved layout.
-                    if let Ok(Some(mut previous)) = self.load() {
-                        previous.quicklist = session.quicklist;
-                        session = previous;
-                    }
-                }
-                let result = self.write(&session);
+                let result = self.save(event.editor, initial_quicklist, checkpoint.as_ref());
                 failed.store(result.is_err(), Ordering::Relaxed);
                 if let Err(error) = result {
                     log::warn!("Could not save session {:?}: {error}", self.file);
@@ -185,7 +183,37 @@ impl SessionStore {
         SessionHook {
             _registration: registration,
             save_failed,
+            initial_quicklist,
         }
+    }
+
+    pub(super) fn save(
+        &self,
+        editor: &Editor,
+        initial_quicklist: u64,
+        checkpoint: Option<&Self>,
+    ) -> anyhow::Result<()> {
+        let mut session = self.capture(editor);
+        if session.files.is_empty() {
+            if session.quicklist.is_empty() && editor.quicklist.revision() == initial_quicklist {
+                return Ok(());
+            }
+            // A quicklist edit in a scratch pane must not erase the saved layout.
+            if let Ok(Some(mut previous)) = self.load() {
+                previous.quicklist = session.quicklist;
+                session = previous;
+            }
+        }
+        self.write(&session).inspect_err(|_| {
+            // EditorWillExit precedes view teardown. A host can exit before its
+            // first timer tick, so preserve the snapshot while it's still available.
+            if let Some(checkpoint) = checkpoint
+                && session.has_content()
+                && let Err(error) = checkpoint.write(&session)
+            {
+                log::warn!("Could not preserve workspace checkpoint: {error}");
+            }
+        })
     }
 
     pub(super) fn load(&self) -> anyhow::Result<Option<Session>> {
@@ -268,7 +296,11 @@ impl SessionStore {
                 active = Some(files.len());
             }
             indexes.insert(doc.id(), files.len());
-            files.push(FileState { path, cursor });
+            files.push(FileState {
+                path,
+                cursor,
+                selection: selection.and_then(|sel| SelectionSnapshot::capture_extra(text, sel)),
+            });
         }
         let layout = editor.tree.snapshot(|view| {
             let id = view.document_id();
@@ -320,8 +352,12 @@ impl SessionStore {
             // A restored pane has its own cursor. Use the file cursor for hidden buffers
             // and for a session created by an earlier release.
             if !restored_layout || doc.try_selection(focused).is_none() {
-                let position = file.cursor.resolve(doc.text().slice(..));
-                doc.set_open_selection(focused, Selection::point(position));
+                let text = doc.text().slice(..);
+                let selection = file
+                    .selection
+                    .and_then(|snapshot| snapshot.resolve(text))
+                    .unwrap_or_else(|| Selection::point(file.cursor.resolve(text)));
+                doc.set_open_selection(focused, selection);
             }
         }
         if !restored_layout {

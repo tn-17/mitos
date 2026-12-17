@@ -126,6 +126,8 @@ impl Profile {
         paths.extend(theme_dirs.iter().map(|dir| dir.join("themes")));
         let languages = if scope == Scope::Bundled {
             // No delayed disk lookups in the fallback, even after opening a new file.
+            config.editor.restore_session = Some(false);
+            config.editor.files.recover_unsaved = Some(false);
             snippets.user_file.clear();
             theme_dirs.clear();
             language::loader::default_lang_loader(syntax::Resources::new(Vec::new()))
@@ -233,6 +235,40 @@ mod tests {
     }
 
     #[test]
+    fn persistence_policy_only_comes_from_the_user() {
+        let project = r#"
+            [editor]
+            restore-session = true
+            restore_session = false
+            text-width = 95
+            [editor.files]
+            recover-unsaved = true
+            recover_unsaved = false
+        "#;
+        let keymap = "[editor]\nrestore-session = false\nfiles.recover-unsaved = false";
+        for (user, restore, recover) in [
+            ("", None, None),
+            (
+                "[editor]\nrestore-session = false\nfiles.recover-unsaved = false",
+                Some(false),
+                Some(false),
+            ),
+            ("[editor]\nrestore-session = true", Some(true), None),
+            ("[editor.files]\nrecover-unsaved = true", None, Some(true)),
+        ] {
+            let config = Config::host_config(
+                ConfigRaw::host_layer(user).unwrap(),
+                ConfigRaw::host_layer(project).unwrap(),
+                Some(keymap),
+            )
+            .unwrap();
+            assert_eq!(config.editor.restore_session, restore);
+            assert_eq!(config.editor.files.recover_unsaved, recover);
+            assert_eq!(config.editor.text_width, 95);
+        }
+    }
+
+    #[test]
     fn recovery_does_not_parse_project_files_or_grant_local_access() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join(".mitos");
@@ -241,6 +277,8 @@ mod tests {
             fs::write(project.join(name), "broken [")?;
         }
         let profile = Profile::restricted(dir.path(), true, false)?;
+        assert_eq!(profile.config.editor.restore_session, Some(false));
+        assert_eq!(profile.config.editor.files.recover_unsaved, Some(false));
         assert_eq!(profile.root, dir.path().canonicalize()?);
         assert!(!profile
             .trust

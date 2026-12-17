@@ -15,6 +15,7 @@ mod headless;
 mod input;
 mod interactive;
 mod lsp;
+pub mod persistence;
 mod program_resume;
 mod recovery;
 mod render;

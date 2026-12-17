@@ -26,7 +26,7 @@ pub(crate) struct DraftAccess {
 }
 
 struct State {
-    decision: Cell<Decision>,
+    decision: Cell<DraftPolicy>,
     hint_requested: Cell<bool>,
 }
 
@@ -34,8 +34,8 @@ pub(super) struct WorkspacePolicy {
     file: PathBuf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Decision {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftPolicy {
     Skip,
     Allow,
     Deny,
@@ -46,10 +46,10 @@ impl WorkspacePolicy {
         Self { file }
     }
 
-    fn decision(&self) -> anyhow::Result<Decision> {
+    fn decision(&self) -> anyhow::Result<DraftPolicy> {
         Ok(match read_decision(&self.file)? {
-            Some(true) | None => Decision::Allow,
-            Some(false) => Decision::Deny,
+            Some(true) | None => DraftPolicy::Allow,
+            Some(false) => DraftPolicy::Deny,
         })
     }
 
@@ -75,7 +75,7 @@ impl WorkspacePolicy {
         // A revocation and any in-flight plaintext write must finish in a defined order.
         let lock = self.open_lock()?;
         lock.lock_shared()?;
-        Ok((self.decision()? == Decision::Allow).then_some(lock))
+        Ok((self.decision()? == DraftPolicy::Allow).then_some(lock))
     }
 }
 
@@ -83,9 +83,9 @@ impl DraftAccess {
     pub(super) fn load(writer: DraftWriter) -> Self {
         let decision = writer.policy().decision().unwrap_or_else(|error| {
             log::warn!("Could not read draft policy: {error:#}");
-            Decision::Deny
+            DraftPolicy::Deny
         });
-        writer.set_enabled(decision == Decision::Allow);
+        writer.set_enabled(decision == DraftPolicy::Allow);
         Self {
             writer,
             state: Rc::new(State {
@@ -95,23 +95,27 @@ impl DraftAccess {
         }
     }
 
-    pub(super) fn enabled(&self) -> bool {
-        if self.state.decision.get() == Decision::Skip {
-            return false;
+    pub(super) fn decision(&self) -> DraftPolicy {
+        if self.state.decision.get() == DraftPolicy::Skip {
+            return DraftPolicy::Skip;
         }
-        let decision = self.writer.policy().decision().unwrap_or(Decision::Deny);
+        let decision = self.writer.policy().decision().unwrap_or(DraftPolicy::Deny);
         self.set_decision(decision);
-        decision == Decision::Allow
+        decision
     }
 
-    fn prompt(&self) -> Select<Decision> {
+    pub(super) fn enabled(&self) -> bool {
+        self.decision() == DraftPolicy::Allow
+    }
+
+    fn prompt(&self) -> Select<DraftPolicy> {
         let access = self.clone();
         Select::new(
             format!(
                 "Keep recovery drafts for {}? Mitos stores unsaved edits as local plaintext.",
                 self.writer.workspace().display()
             ),
-            [Decision::Skip, Decision::Allow, Decision::Deny],
+            [DraftPolicy::Skip, DraftPolicy::Allow, DraftPolicy::Deny],
             (),
             move |editor, choice, event| {
                 if event == PromptEvent::Validate
@@ -123,26 +127,30 @@ impl DraftAccess {
         )
     }
 
-    fn choose(&self, decision: Decision) -> anyhow::Result<()> {
+    pub(super) fn choose(&self, decision: DraftPolicy) -> anyhow::Result<()> {
         match decision {
-            Decision::Allow | Decision::Deny => {
-                self.writer.policy().remember(decision == Decision::Allow)?;
+            DraftPolicy::Allow | DraftPolicy::Deny => {
+                self.writer
+                    .policy()
+                    .remember(decision == DraftPolicy::Allow)?;
             }
-            Decision::Skip => {}
+            DraftPolicy::Skip => {}
         }
         self.set_decision(decision);
         Ok(())
     }
 
-    fn set_decision(&self, decision: Decision) {
+    fn set_decision(&self, decision: DraftPolicy) {
         if self.state.decision.replace(decision) != decision {
-            self.writer.set_enabled(decision == Decision::Allow);
+            self.writer.set_enabled(decision == DraftPolicy::Allow);
             self.state.hint_requested.set(false);
         }
     }
 
     pub(super) fn hint(&self, jobs: &mut Jobs) {
-        if self.state.decision.get() != Decision::Allow || self.state.hint_requested.replace(true) {
+        if self.state.decision.get() != DraftPolicy::Allow
+            || self.state.hint_requested.replace(true)
+        {
             return;
         }
         let writer = self.writer.clone();
@@ -172,7 +180,7 @@ fn read_decision(file: &Path) -> anyhow::Result<Option<bool>> {
     }
 }
 
-impl menu::Item for Decision {
+impl menu::Item for DraftPolicy {
     type Data = ();
 
     fn format(&self, _: &()) -> menu::Row<'_> {
@@ -216,12 +224,12 @@ mod tests {
         };
         let first = launch();
         assert!(first.enabled());
-        first.choose(Decision::Skip)?;
+        first.choose(DraftPolicy::Skip)?;
         assert!(!first.enabled());
         assert!(launch().enabled());
-        first.choose(Decision::Deny)?;
+        first.choose(DraftPolicy::Deny)?;
         assert!(!launch().enabled());
-        first.choose(Decision::Allow)?;
+        first.choose(DraftPolicy::Allow)?;
         assert!(launch().enabled());
         Ok(())
     }

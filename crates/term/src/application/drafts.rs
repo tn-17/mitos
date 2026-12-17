@@ -1,5 +1,6 @@
 //! Opt-in snapshots of dirty file buffers, owned by a recovery instance.
 
+pub use super::draft_policy::DraftPolicy;
 use super::{
     draft_policy::{DraftAccess, WorkspacePolicy},
     recovery::Instance,
@@ -40,7 +41,7 @@ const PREVIEW_ID: &str = "draft-recovery";
 
 pub(super) struct Drafts {
     access: DraftAccess,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
     hooks: Option<[event::HookRegistration; 2]>,
 }
 
@@ -124,8 +125,14 @@ impl Drafts {
     }
 
     pub(super) fn checkpoint(&mut self, editor: &Editor) {
+        if let Err(error) = self.schedule(editor) {
+            log::warn!("Could not schedule buffer draft: {error:#}");
+        }
+    }
+
+    fn schedule(&mut self, editor: &Editor) -> anyhow::Result<()> {
         if !self.access.enabled() || self.task.as_ref().is_some_and(|task| !task.is_finished()) {
-            return;
+            return Ok(());
         }
         let writer = self.access.writer.clone();
         let eligible: Vec<_> = editor
@@ -137,14 +144,17 @@ impl Drafts {
             .collect();
         let wanted: HashSet<_> = eligible.iter().map(|(doc, _)| doc.id()).collect();
         let mut state = writer.0.state.lock().unwrap();
+        let mut result = Ok(());
         // Keep eligible drafts when buffer order changes or the limit is reached.
         state.slots.retain(|&id, _| {
             if wanted.contains(&id) {
                 return true;
             }
-            remove_checkpoint(&checkpoint_path(writer.directory(), id))
-                .inspect_err(|error| log::warn!("Could not remove buffer draft: {error}"))
-                .is_err()
+            if let Err(error) = remove_checkpoint(&checkpoint_path(writer.directory(), id)) {
+                result = Err(anyhow::Error::from(error).context("Could not remove buffer draft"));
+                return true;
+            }
+            false
         });
         let pending: Vec<_> = eligible
             .into_iter()
@@ -156,13 +166,34 @@ impl Drafts {
         drop(state);
         if !pending.is_empty() {
             self.task = Some(tokio::task::spawn_blocking(move || {
+                let mut result = Ok(());
                 for capture in pending {
                     if let Err(error) = writer.write(capture) {
                         log::warn!("Could not checkpoint buffer draft: {error:#}");
+                        result = Err(error);
                     }
                 }
+                result
             }));
         }
+        result
+    }
+
+    async fn wait_for_writer(&mut self) -> anyhow::Result<()> {
+        let Some(task) = &mut self.task else {
+            return Ok(());
+        };
+        let result = task.await;
+        self.task = None;
+        result?
+    }
+
+    pub(super) async fn flush(&mut self, editor: &Editor) -> anyhow::Result<()> {
+        // Even after a failed write, give every current version a chance to persist.
+        let previous = self.wait_for_writer().await;
+        let scheduled = self.schedule(editor);
+        let current = self.wait_for_writer().await;
+        current.and(scheduled).and(previous)
     }
 
     pub(super) async fn quit(mut self) {
@@ -221,7 +252,35 @@ impl DraftWriter {
     }
 
     pub(super) fn accepts(&self, path: &Path) -> bool {
-        path.is_absolute() && stdx::path::canonicalize_existing(path).starts_with(self.workspace())
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        // A new file may have missing parents. Never treat a dangling symlink
+        // or an inaccessible ancestor as a missing name inside the workspace.
+        for ancestor in path.ancestors() {
+            match ancestor.canonicalize() {
+                Ok(real) => return real.starts_with(self.workspace()),
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && ancestor
+                            .symlink_metadata()
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    fn review_permission(&self) -> anyhow::Result<File> {
+        let permission = self.policy().acquire_write_permission()?;
+        let state = self.0.state.lock().unwrap();
+        permission
+            .filter(|_| state.enabled && !state.closed)
+            .context("Draft recovery is disabled for this workspace")
     }
 
     pub(super) fn set_enabled(&self, enabled: bool) {
@@ -268,6 +327,10 @@ impl DraftWriter {
         let Some(_permission) = self.policy().acquire_write_permission()? else {
             return Ok(false);
         };
+        self.write_permitted(capture)
+    }
+
+    fn write_permitted(&self, capture: Capture) -> anyhow::Result<bool> {
         let path = checkpoint_path(self.directory(), capture.id);
         let record = Draft {
             path: capture.version.path.as_os_str().to_owned(),
@@ -302,9 +365,13 @@ impl DraftWriter {
     }
 
     fn checkpoint_recovered(&self, doc: &Document, path: &Path) -> anyhow::Result<bool> {
+        if !self.accepts(path) || draft_path(doc) != Some(path) {
+            return Ok(false);
+        }
         let capture = Capture::new(doc, path);
         if self.0.state.lock().unwrap().request(&capture) {
-            self.write(capture)
+            // The transfer already holds the workspace's shared policy lock.
+            self.write_permitted(capture)
         } else {
             Ok(false)
         }
@@ -361,18 +428,29 @@ impl Draft {
     }
 }
 
-#[derive(Clone)]
-struct Candidate {
+#[derive(Clone, Debug)]
+pub struct DraftEntry {
     file: PathBuf,
     path: PathBuf,
     modified: SystemTime,
 }
 
-impl Candidate {
+impl DraftEntry {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn modified(&self) -> SystemTime {
+        self.modified
+    }
+
     fn list(writer: &DraftWriter) -> Vec<Self> {
         let current = writer.directory();
         let mut candidates = Vec::new();
         let Some(root) = current.parent() else {
+            return candidates;
+        };
+        let Ok(_permission) = writer.review_permission() else {
             return candidates;
         };
         for directory in Instance::directories(root).filter(|directory| directory != current) {
@@ -402,27 +480,84 @@ impl Candidate {
         candidates
     }
 
-    fn claim(&self) -> anyhow::Result<Instance> {
+    fn claim(&self, writer: &DraftWriter) -> anyhow::Result<(Instance, File, Draft)> {
         let directory = self
             .file
             .parent()
             .expect("candidate has an instance directory");
-        Instance::try_claim(directory.to_owned())?.context("Draft is in use by another editor")
+        if directory.parent() != writer.directory().parent()
+            || directory == writer.directory()
+            || !directory.symlink_metadata()?.is_dir()
+            || !writer.accepts(self.path())
+        {
+            bail!("Draft is not in the approved workspace");
+        }
+        let permission = writer.review_permission()?;
+        let instance = Instance::try_claim(directory.to_owned())?
+            .context("Draft is in use by another editor")?;
+        let metadata = self.file.symlink_metadata()?;
+        if !metadata.is_file() || metadata.modified()? != self.modified {
+            bail!("Draft changed. Open :recover again");
+        }
+        let draft = Draft::read(&self.file)?;
+        if Path::new(&draft.path) != self.path() {
+            bail!("Draft changed. Open :recover again");
+        }
+        Ok((instance, permission, draft))
     }
 }
 
-pub(crate) fn recover(cx: &mut Context, _args: Args) -> anyhow::Result<()> {
-    let access = cx
-        .interaction
-        .draft_access
-        .as_ref()
-        .context("Unsaved recovery is disabled for this launch")?;
+impl super::persistence::Persistence {
+    pub fn draft_policy(&self) -> Option<DraftPolicy> {
+        self.drafts().map(DraftAccess::decision)
+    }
+
+    pub fn set_draft_policy(&self, policy: DraftPolicy) -> anyhow::Result<()> {
+        self.drafts()
+            .context("Unsaved recovery is disabled for this launch")?
+            .choose(policy)
+    }
+
+    fn draft_writer(&self) -> anyhow::Result<&DraftWriter> {
+        enabled_writer(self.drafts())
+    }
+
+    pub fn scan_drafts(&self) -> anyhow::Result<tokio::task::JoinHandle<Vec<DraftEntry>>> {
+        let writer = self.draft_writer()?.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            DraftEntry::list(&writer)
+        }))
+    }
+
+    pub fn list_drafts(&self) -> anyhow::Result<Vec<DraftEntry>> {
+        Ok(DraftEntry::list(self.draft_writer()?))
+    }
+
+    pub fn review(&self, editor: &Editor, entry: &DraftEntry) -> anyhow::Result<DraftReview> {
+        DraftReview::new(entry.clone(), &editor.file_loader(), self.draft_writer()?)
+    }
+
+    pub fn recover(&self, editor: &mut Editor, review: &DraftReview) -> anyhow::Result<()> {
+        review.apply(editor, self.draft_writer()?)
+    }
+
+    pub fn discard(&self, review: &DraftReview) -> anyhow::Result<()> {
+        review.discard(self.draft_writer()?)
+    }
+}
+
+fn enabled_writer(access: Option<&DraftAccess>) -> anyhow::Result<&DraftWriter> {
+    let access = access.context("Unsaved recovery is disabled for this launch")?;
     if !access.enabled() {
         bail!("Unsaved recovery is disabled in this workspace. Run :recover-policy to change it");
     }
-    let writer = access.writer.clone();
+    Ok(&access.writer)
+}
+
+pub(crate) fn recover(cx: &mut Context, _args: Args) -> anyhow::Result<()> {
+    let writer = enabled_writer(cx.interaction.draft_access.as_ref())?.clone();
     cx.jobs.callback(async move {
-        let candidates = tokio::task::spawn_blocking(move || Candidate::list(&writer)).await?;
+        let candidates = tokio::task::spawn_blocking(move || DraftEntry::list(&writer)).await?;
         Ok(Callback::ui(move |compositor, cx| {
             if !cx
                 .interaction
@@ -436,7 +571,7 @@ pub(crate) fn recover(cx: &mut Context, _args: Args) -> anyhow::Result<()> {
                 cx.editor.set_status("No unsaved drafts to recover");
                 return;
             }
-            let columns = [PickerColumn::new("file", |item: &Candidate, _| {
+            let columns = [PickerColumn::new("file", |item: &DraftEntry, _| {
                 Cell::from(item.path.to_string_lossy())
             })];
             let picker = Picker::new(
@@ -455,96 +590,118 @@ pub(crate) fn recover(cx: &mut Context, _args: Args) -> anyhow::Result<()> {
 }
 
 pub(super) fn has_abandoned_drafts(writer: &DraftWriter) -> bool {
-    !Candidate::list(writer).is_empty()
+    !DraftEntry::list(writer).is_empty()
 }
 
-fn show_preview(cx: &mut Context, candidate: Candidate) {
+fn show_preview(cx: &mut Context, candidate: DraftEntry) {
+    let Ok(writer) = enabled_writer(cx.interaction.draft_access.as_ref()).cloned() else {
+        return;
+    };
     let loader = cx.editor.file_loader();
     cx.jobs.callback(async move {
-        let preview =
-            tokio::task::spawn_blocking(move || RecoveryPreview::new(candidate, &loader)).await??;
-        Ok(Callback::ui(move |compositor, _| {
+        let preview = tokio::task::spawn_blocking(move || {
+            DraftReview::new(candidate, &loader, &writer).map(RecoveryPreview::new)
+        })
+        .await??;
+        Ok(Callback::ui(move |compositor, cx| {
+            if enabled_writer(cx.interaction.draft_access.as_ref()).is_err() {
+                return;
+            }
             compositor
                 .replace_or_push(PREVIEW_ID, Popup::new(PREVIEW_ID, preview).auto_close(true));
         }))
     });
 }
 
-fn load_disk(loader: &FileLoader, path: &Path) -> anyhow::Result<LoadedFile> {
-    if path
-        .metadata()
-        .is_ok_and(|stat| stat.len() > MAX_BYTES as u64)
-    {
-        bail!("File exceeds the recovery size limit");
-    }
+fn load_disk(loader: &FileLoader, path: &Path) -> anyhow::Result<(LoadedFile, bool)> {
+    let missing = match path.metadata() {
+        Ok(stat) if stat.len() > MAX_BYTES as u64 => bail!("File exceeds the recovery size limit"),
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
     let mut tasks = event::TaskController::new();
     let file = loader.load(path, &tasks.restart())?;
     file.text().context("File is binary")?;
-    Ok(file)
+    Ok((file, missing))
 }
 
-struct RecoveryPreview {
-    candidate: Candidate,
-    draft: Draft,
-    base: Option<Rope>,
-    diff: ReviewView,
+struct DiskBase {
+    text: Rope,
+    missing: bool,
 }
 
-impl RecoveryPreview {
-    fn new(candidate: Candidate, loader: &FileLoader) -> anyhow::Result<Self> {
-        let instance = candidate.claim()?;
-        let draft = Draft::read(&candidate.file)?;
-        drop(instance);
-        let path = Path::new(&draft.path);
-        let (base, diff) = match load_disk(loader, path) {
-            Ok(file) => {
-                let base = file.text().expect("validated text file").clone();
-                let review = Review::new(base.clone(), Rope::from(draft.text.as_str()), None);
-                (
-                    Some(base),
-                    ReviewView::new(
-                        format!("Disk → draft · r recover · d discard · {}", path.display()),
-                        review,
-                    ),
-                )
-            }
-            Err(error) => {
-                let review = Review::new(Rope::new(), Rope::from(draft.text.as_str()), None);
-                (
-                    None,
-                    ReviewView::new(format!("Draft · d discard · {error}"), review),
-                )
-            }
-        };
+pub struct DraftReview {
+    candidate: DraftEntry,
+    text: String,
+    base: Result<DiskBase, String>,
+}
+
+impl DraftReview {
+    fn new(
+        candidate: DraftEntry,
+        loader: &FileLoader,
+        writer: &DraftWriter,
+    ) -> anyhow::Result<Self> {
+        let (_, _permission, draft) = candidate.claim(writer)?;
+        let base = load_disk(loader, candidate.path())
+            .map(|(file, missing)| DiskBase {
+                text: file.text().expect("validated text file").clone(),
+                missing,
+            })
+            .map_err(|error| error.to_string());
         Ok(Self {
             candidate,
-            draft,
+            text: draft.text,
             base,
-            diff,
         })
     }
 
-    fn apply(&self, cx: &mut Context) -> anyhow::Result<()> {
-        let Some(base) = &self.base else {
-            bail!("Disk text is unavailable for recovery review");
-        };
-        let previous = self.candidate.claim()?;
-        let draft = Draft::read(&self.candidate.file)?;
-        if draft.path != self.draft.path || draft.text != self.draft.text {
+    pub fn path(&self) -> &Path {
+        self.candidate.path()
+    }
+
+    /// Absent for both new files and unreadable files; only the latter have an error.
+    pub fn disk(&self) -> Option<&Rope> {
+        self.base
+            .as_ref()
+            .ok()
+            .filter(|base| !base.missing)
+            .map(|base| &base.text)
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.base.as_ref().err().map(String::as_str)
+    }
+
+    fn reclaim(&self, writer: &DraftWriter) -> anyhow::Result<(Instance, File)> {
+        let (previous, permission, draft) = self.candidate.claim(writer)?;
+        if draft.text != self.text {
             bail!("Draft changed. Open :recover again");
         }
-        let path = Path::new(&draft.path);
-        let writer = &cx
-            .interaction
-            .draft_access
-            .as_ref()
-            .filter(|access| access.enabled() && access.writer.accepts(path))
-            .context("Draft recovery is disabled for this file")?
-            .writer;
-        let editor = &mut *cx.editor;
-        let file = load_disk(&editor.file_loader(), path)?;
-        if file.text() != Some(base) {
+        Ok((previous, permission))
+    }
+
+    fn apply(&self, editor: &mut Editor, writer: &DraftWriter) -> anyhow::Result<()> {
+        let Ok(snapshot) = &self.base else {
+            bail!("Disk text is unavailable for recovery review");
+        };
+        let (previous, _permission) = self.reclaim(writer)?;
+        let base = &snapshot.text;
+        let path = self.path();
+        let (file, missing) = load_disk(&editor.file_loader(), path)?;
+        if file.text() != Some(base) || missing != snapshot.missing {
             bail!("File changed on disk. Open :recover again");
+        }
+        if editor
+            .document_by_path(path)
+            .is_some_and(|doc| doc.is_modified() || doc.text() != base)
+        {
+            bail!("Open buffer differs from disk. Save, reload, or close it before recovery");
         }
         let id = editor.finish_file_open(file, Action::Replace)?;
         let doc = editor.document(id).expect("file opened for recovery");
@@ -552,11 +709,10 @@ impl RecoveryPreview {
             bail!("Open buffer differs from disk. Save, reload, or close it before recovery");
         }
         let version = doc.version();
-        let text = Rope::from(draft.text.as_str());
-        if &text != base {
+        if snapshot.missing || base != self.text() {
             let changes = Transaction::change(
                 base,
-                [(0, base.len_chars(), Some(draft.text.as_str().into()))].into_iter(),
+                [(0, base.len_chars(), Some(self.text().into()))].into_iter(),
             );
             editor.apply_document_changes(id, version, changes.changes())?;
             // Transfer ownership only after the newly recovered buffer is checkpointed.
@@ -582,12 +738,37 @@ impl RecoveryPreview {
         Ok(())
     }
 
-    fn discard(&self, editor: &mut Editor) -> anyhow::Result<()> {
-        let previous = self.candidate.claim()?;
+    fn discard(&self, writer: &DraftWriter) -> anyhow::Result<()> {
+        let (previous, _permission) = self.reclaim(writer)?;
         fs::remove_file(&self.candidate.file)?;
         previous.clean_if_empty();
-        editor.set_status("Draft discarded");
         Ok(())
+    }
+}
+
+struct RecoveryPreview {
+    review: DraftReview,
+    diff: ReviewView,
+}
+
+impl RecoveryPreview {
+    fn new(review: DraftReview) -> Self {
+        let title = match review.error() {
+            Some(error) => format!("Draft · d discard · {error}"),
+            None => format!(
+                "Disk → draft · r recover · d discard · {}",
+                review.path().display()
+            ),
+        };
+        let changes = Review::new(
+            review.disk().cloned().unwrap_or_else(Rope::new),
+            Rope::from(review.text()),
+            None,
+        );
+        Self {
+            review,
+            diff: ReviewView::new(title, changes),
+        }
     }
 }
 
@@ -609,9 +790,12 @@ impl Component for RecoveryPreview {
             return self.diff.handle_event(event, cx);
         }
         let result = if matches!(event, Event::Key(key) if *key == key!('r')) {
-            self.apply(cx)
+            enabled_writer(cx.interaction.draft_access.as_ref())
+                .and_then(|writer| self.review.apply(cx.editor, writer))
         } else if matches!(event, Event::Key(key) if *key == key!('d')) {
-            self.discard(cx.editor)
+            enabled_writer(cx.interaction.draft_access.as_ref())
+                .and_then(|writer| self.review.discard(writer))
+                .map(|()| cx.editor.set_status("Draft discarded"))
         } else {
             return self.diff.handle_event(event, cx);
         };
@@ -629,13 +813,11 @@ impl Component for RecoveryPreview {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_newly_dirty_buffer_keeps_existing_drafts_at_capacity() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+    fn test_app(root: &Path) -> anyhow::Result<crate::application::TestApplication> {
         let mut config = crate::config::Config::default();
         config.editor.lsp.enable = false;
         config.editor.files.watch.enable = false;
-        let mut app = crate::application::App::with_backend(
+        crate::application::App::with_backend(
             tui::backend::TestBackend::new(80, 24),
             crate::args::Args::default(),
             config,
@@ -643,10 +825,186 @@ mod tests {
                 toml::from_str("language = []")?,
                 loader::syntax::Resources::default(),
             )?,
-            workspace::WorkspaceTrust::fully_trusted(root.path().join("trust")),
+            workspace::WorkspaceTrust::fully_trusted(root.join("trust")),
             event::EventHub::default(),
             |_, _| {},
+        )
+    }
+
+    fn abandoned_draft(root: &Path, path: &Path) -> anyhow::Result<(Instance, Drafts, DraftEntry)> {
+        let current = Instance::new(root)?;
+        let drafts = Drafts::new(
+            current.directory.clone(),
+            root.canonicalize()?,
+            root.join("policy.json"),
+        );
+        let previous = Instance::new(root)?;
+        let file = previous.directory.join("draft-1.json");
+        super::super::session::write_checkpoint(
+            &file,
+            &Draft {
+                path: path.as_os_str().to_owned(),
+                text: "recovered\n".into(),
+            },
         )?;
+        drop(previous);
+        let entry = DraftEntry::list(&drafts.access.writer).pop().unwrap();
+        Ok((current, drafts, entry))
+    }
+
+    #[tokio::test]
+    async fn review_rejects_disk_changes_and_dirty_buffers_without_consuming_draft(
+    ) -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("notes.txt");
+        fs::write(&path, "original\n")?;
+        let (_current, drafts, entry) = abandoned_draft(root.path(), &path)?;
+        let writer = &drafts.access.writer;
+        let mut app = test_app(root.path())?;
+        let editor = &mut app.editor;
+        let review = DraftReview::new(entry.clone(), &editor.file_loader(), writer)?;
+        assert_eq!(review.disk().unwrap(), "original\n");
+        fs::write(&path, "external\n")?;
+        assert!(review.apply(editor, writer).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "external\n");
+        assert!(entry.file.exists());
+
+        let review = DraftReview::new(entry.clone(), &editor.file_loader(), writer)?;
+        let id = editor.open(&path, Action::Replace)?;
+        let doc = editor.document(id).unwrap();
+        let changes = Transaction::change(doc.text(), [(0, 0, Some("local ".into()))].into_iter());
+        editor.apply_document_changes(id, doc.version(), changes.changes())?;
+        assert!(review.apply(editor, writer).is_err());
+        assert_eq!(editor.document(id).unwrap().text(), "local external\n");
+        assert_eq!(Draft::read(&entry.file)?.text, "recovered\n");
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_file_transfers_only_into_dirty_buffer_and_flush_keeps_latest_edit(
+    ) -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("new.txt");
+        let (current, mut drafts, entry) = abandoned_draft(root.path(), &path)?;
+        let mut app = test_app(root.path())?;
+        let editor = &mut app.editor;
+        let writer = &drafts.access.writer;
+        let review = DraftReview::new(entry.clone(), &editor.file_loader(), writer)?;
+        assert!(review.disk().is_none() && review.error().is_none());
+        // Creating a file matching the loader's initial newline is still a conflict.
+        fs::write(&path, "\n")?;
+        assert!(review.apply(editor, writer).is_err());
+        assert!(entry.file.exists());
+        fs::remove_file(&path)?;
+        review.apply(editor, writer)?;
+        let doc = editor.document_by_path(&path).unwrap();
+        assert!(doc.is_modified());
+        assert_eq!(doc.text(), "recovered\n");
+        assert!(!entry.file.exists());
+        let id = doc.id();
+        let checkpoint = checkpoint_path(&current.directory, id);
+        assert_eq!(Draft::read(&checkpoint)?.text, "recovered\n");
+        for edit in ["one ", "two "] {
+            drafts.checkpoint(editor);
+            let doc = editor.document(id).unwrap();
+            let changes = Transaction::change(doc.text(), [(0, 0, Some(edit.into()))].into_iter());
+            editor.apply_document_changes(id, doc.version(), changes.changes())?;
+        }
+        drafts.flush(editor).await?;
+        assert_eq!(Draft::read(&checkpoint)?.text, "two one recovered\n");
+        assert!(!path.exists());
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_review_cannot_discard_live_disabled_or_replaced_draft() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("draft.txt");
+        let (_current, drafts, entry) = abandoned_draft(root.path(), &path)?;
+        let writer = &drafts.access.writer;
+        let mut app = test_app(root.path())?;
+        let review = DraftReview::new(entry.clone(), &app.editor.file_loader(), writer)?;
+        let owner = Instance::try_claim(entry.file.parent().unwrap().to_owned())?.unwrap();
+        assert!(review.discard(writer).is_err());
+        assert!(review.apply(&mut app.editor, writer).is_err());
+        drop(owner);
+        drafts.access.choose(DraftPolicy::Skip)?;
+        assert!(review.discard(writer).is_err());
+        assert!(DraftEntry::list(writer).is_empty());
+        drafts.access.choose(DraftPolicy::Allow)?;
+        writer.policy().remember(false)?;
+        assert!(review.apply(&mut app.editor, writer).is_err());
+        assert!(review.discard(writer).is_err());
+        assert!(entry.file.exists());
+        writer.policy().remember(true)?;
+        super::super::session::write_checkpoint(
+            &entry.file,
+            &Draft {
+                path: path.into_os_string(),
+                text: "replacement".into(),
+            },
+        )?;
+        assert!(review.discard(writer).is_err());
+        assert_eq!(Draft::read(&entry.file)?.text, "replacement");
+        let fresh = DraftEntry::list(writer).pop().unwrap();
+        DraftReview::new(fresh, &app.editor.file_loader(), writer)?.discard(writer)?;
+        assert!(!entry.file.exists());
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_escape_after_review_blocks_recovery_and_discard() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let link = root.path().join("new.txt");
+        let (_current, drafts, entry) = abandoned_draft(root.path(), &link)?;
+        let writer = &drafts.access.writer;
+        let mut app = test_app(root.path())?;
+        let review = DraftReview::new(entry.clone(), &app.editor.file_loader(), writer)?;
+        std::os::unix::fs::symlink(external.path().join("missing.txt"), &link)?;
+        assert!(review.apply(&mut app.editor, writer).is_err());
+        assert!(review.discard(writer).is_err());
+        assert!(entry.file.exists());
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flush_reports_failed_publication_and_retries_the_version() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let current = Instance::new(root.path())?;
+        let mut drafts = Drafts::new(
+            current.directory.clone(),
+            root.path().canonicalize()?,
+            root.path().join("policy.json"),
+        );
+        let mut app = test_app(root.path())?;
+        let editor = &mut app.editor;
+        let id = editor.open(&root.path().join("new.txt"), Action::Replace)?;
+        let doc = editor.document(id).unwrap();
+        let changes = Transaction::change(doc.text(), [(0, 0, Some("dirty".into()))].into_iter());
+        editor.apply_document_changes(id, doc.version(), changes.changes())?;
+        let checkpoint = checkpoint_path(&current.directory, id);
+        fs::create_dir(&checkpoint)?;
+        assert!(drafts.flush(editor).await.is_err());
+        fs::remove_dir(&checkpoint)?;
+        drafts.flush(editor).await?;
+        assert_eq!(
+            Draft::read(&checkpoint)?.text,
+            editor.document(id).unwrap().text().to_string()
+        );
+        assert!(app.close().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_newly_dirty_buffer_keeps_existing_drafts_at_capacity() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = test_app(root.path())?;
         let mut drafts = Drafts::new(
             root.path().to_owned(),
             root.path().canonicalize()?,
@@ -667,14 +1025,14 @@ mod tests {
             edit(editor, last)?;
         }
         drafts.checkpoint(editor);
-        drafts.task.take().unwrap().await?;
+        drafts.task.take().unwrap().await??;
         let last_file = checkpoint_path(root.path(), last);
         assert!(last_file.is_file());
 
         edit(editor, first)?;
         drafts.checkpoint(editor);
         if let Some(task) = drafts.task.take() {
-            task.await?;
+            task.await??;
         }
         assert!(last_file.is_file());
         let first_file = checkpoint_path(root.path(), first);
@@ -683,7 +1041,7 @@ mod tests {
 
         assert!(editor.close_document(last, true).is_ok());
         drafts.checkpoint(editor);
-        drafts.task.take().unwrap().await?;
+        drafts.task.take().unwrap().await??;
         assert!(first_file.is_file());
         assert!(!last_file.exists());
         assert!(app.close().await.is_empty());
@@ -773,6 +1131,7 @@ mod tests {
             root.path().canonicalize()?,
             policy,
         );
+        writer.set_enabled(true);
         let path = root.path().join("buffer.txt");
         let draft = Draft {
             path: path.clone().into_os_string(),
@@ -780,11 +1139,11 @@ mod tests {
         };
         let file = previous.directory.join("draft-1.json");
         super::super::session::write_checkpoint(&file, &draft)?;
-        assert!(Candidate::list(&writer).is_empty());
+        assert!(DraftEntry::list(&writer).is_empty());
 
         fs::write(previous.directory.join("draft-2.json"), b"bad JSON")?;
         drop(previous);
-        let candidates = Candidate::list(&writer);
+        let candidates = DraftEntry::list(&writer);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].file, file);
         assert_eq!(candidates[0].path, path);

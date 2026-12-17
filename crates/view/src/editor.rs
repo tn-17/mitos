@@ -35,7 +35,7 @@ pub use snippet::SnippetNavigation;
 mod registers;
 mod reload;
 mod session;
-pub use session::{TextPosition, ViewSnapshot};
+pub use session::{SelectionSnapshot, TextPosition, ViewSnapshot};
 #[cfg(test)]
 pub(crate) mod tests;
 mod viewport;

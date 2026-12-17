@@ -139,6 +139,19 @@ impl Config {
     ) -> Result<Self, ConfigLoadError> {
         if let Some(editor) = local.editor.as_mut().and_then(toml::Value::as_table_mut) {
             editor.remove("workspace-trust");
+            // Host persistence is a user decision, even in trusted projects.
+            editor.remove("restore-session");
+            editor.remove("restore_session");
+            if let Some(files) = editor.get_mut("files") {
+                // A positional array could replace the entire user table.
+                let files = files.as_table_mut().ok_or_else(|| {
+                    ConfigLoadError::BadConfig(serde::de::Error::custom(
+                        "expected table for `editor.files`",
+                    ))
+                })?;
+                // settings_from_sources strips recover-unsaved for all frontends.
+                files.remove("recover_unsaved");
+            }
         }
         let overlay = keymap.map(parse_source).transpose()?.unwrap_or_default();
         Self::compose(global, local, Some(overlay))

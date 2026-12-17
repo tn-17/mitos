@@ -105,6 +105,12 @@ impl Instance {
         }
     }
 
+    pub(super) fn discard_layout(self) -> io::Result<()> {
+        remove_checkpoint(&self.directory.join(LAYOUT))?;
+        self.clean_if_empty();
+        Ok(())
+    }
+
     pub(super) fn clean_if_empty(self) {
         let empty = fs::read_dir(&self.directory).is_ok_and(|mut entries| {
             entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == OWNER))
@@ -122,7 +128,7 @@ pub(super) struct Recovery {
     // Invalidate queued writes before the instance lock is released on drop.
     drafts: Option<Drafts>,
     instance: Instance,
-    store: SessionStore,
+    pub(super) store: SessionStore,
     checkpoint_layout: bool,
     saved: Option<Session>,
     waiting: Rc<Cell<bool>>,
@@ -162,6 +168,10 @@ impl Recovery {
         })
     }
 
+    pub(super) fn disable_layout(&mut self) {
+        self.checkpoint_layout = false;
+    }
+
     pub(super) fn checkpoint(&mut self, editor: &Editor) {
         if let Some(drafts) = &mut self.drafts {
             drafts.checkpoint(editor);
@@ -169,13 +179,39 @@ impl Recovery {
         if !self.checkpoint_layout || self.waiting.get() {
             return;
         }
-        let snapshot = self.store.capture(editor);
-        if self.saved.as_ref() != Some(&snapshot) {
-            match self.store.write_checkpoint(&snapshot) {
-                Ok(()) => self.saved = Some(snapshot),
-                Err(error) => log::warn!("Could not checkpoint workspace: {error}"),
-            }
+        if let Err(error) = self.save_layout(editor) {
+            log::warn!("Could not checkpoint workspace: {error}");
         }
+    }
+
+    pub(super) fn save_layout(&mut self, editor: &Editor) -> anyhow::Result<bool> {
+        let snapshot = self.store.capture(editor);
+        let has_content = snapshot.has_content();
+        if self.saved.as_ref() != Some(&snapshot) {
+            self.store.write_checkpoint(&snapshot)?;
+            self.saved = Some(snapshot);
+        }
+        Ok(has_content)
+    }
+
+    pub(super) async fn interrupt(
+        mut self,
+        editor: &Editor,
+        save_layout: bool,
+    ) -> anyhow::Result<()> {
+        let layout = if save_layout {
+            self.save_layout(editor).map(|_| ())
+        } else {
+            Ok(())
+        };
+        // Flush even if the layout write failed. Drop hooks before unlocking
+        // the instance, but do not run the clean-quit draft deletion path.
+        let drafts = match self.drafts.take() {
+            Some(mut drafts) => drafts.flush(editor).await,
+            None => Ok(()),
+        };
+        self.instance.clean_if_empty();
+        drafts.and(layout)
     }
 
     pub(super) fn bind_drafts(&mut self, editor: &Editor) -> Option<DraftAccess> {
@@ -193,7 +229,7 @@ impl Recovery {
         self.instance.clean_if_empty();
     }
 
-    fn latest(&self) -> Option<(Instance, Session)> {
+    pub(super) fn latest(&self) -> Option<(Instance, Session)> {
         let parent = self.instance.directory.parent()?;
         let mut candidates: Vec<_> = Instance::directories(parent)
             .filter(|path| *path != self.instance.directory)
@@ -255,11 +291,9 @@ impl Recovery {
                     && (matches!(choice, Choice::UseSaved)
                         || (restored && target.write_checkpoint(&target.capture(editor)).is_ok()))
                 {
-                    let old = target.checkpoint(previous.directory.join(LAYOUT));
-                    if let Err(error) = old.remove() {
+                    if let Err(error) = previous.discard_layout() {
                         log::warn!("Could not remove previous workspace checkpoint: {error}");
                     }
-                    previous.clean_if_empty();
                 }
             },
         ))
