@@ -314,6 +314,57 @@ fn preview_arguments<'a>(
     .map_err(|error| anyhow::anyhow!("'{}': {error}", cmd.name))
 }
 
+/// Resolve named commands without running them. Embedded hosts must be able
+/// to intercept each step (particularly writes, clipboard and shell commands).
+/// A host with literal filename arguments does not need command-line quoting.
+pub fn configured_steps(
+    custom: &CustomCommand,
+    args: &str,
+    literal: impl Fn(&str) -> bool,
+) -> anyhow::Result<Vec<MappableCommand>> {
+    let positional = Args::parse(args, Signature::DEFAULT, false, |token| Ok(token.content))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    custom
+        .commands
+        .iter()
+        .map(|configured| {
+            let mut command = MappableCommand::from_keybinding(configured)?;
+            if let MappableCommand::Typable { name, args, .. } = &mut command
+                && args.contains("%arg")
+            {
+                let mut tokenizer = Tokenizer::new(args, true);
+                let mut output = String::new();
+                let mut start = 0;
+                while let Some(token) = tokenizer.next() {
+                    let token = token.map_err(|error| anyhow::anyhow!("{error}"))?;
+                    if token.kind
+                        != command_line::TokenKind::Expansion(command_line::ExpansionKind::Arg)
+                    {
+                        continue;
+                    }
+                    let end = tokenizer.pos();
+                    let offset = args[..token.content_start]
+                        .rfind("%arg")
+                        .expect("argument expansion");
+                    output.push_str(&args[start..offset]);
+                    let value = expansion::expand_only_arg(token, positional.as_slice())?;
+                    if literal(name) {
+                        output.push_str(&value);
+                    } else {
+                        output.push('\'');
+                        output.push_str(&value.replace('\'', "''"));
+                        output.push('\'');
+                    }
+                    start = end;
+                }
+                output.push_str(&args[start..]);
+                *args = output;
+            }
+            Ok(command)
+        })
+        .collect()
+}
+
 fn resolve(editor: &Editor, input: &str, validate: bool) -> anyhow::Result<VecDeque<Step>> {
     let (name, args, _) = command_line::split(input);
     if name.is_empty() {

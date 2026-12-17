@@ -68,11 +68,15 @@ impl Config {
         }
     }
 
-    /// Resolve only bindings, leaving command validation to a host that may
-    /// supply extra commands. Never import file, plugin or process settings.
+    /// Resolve bindings and named commands, leaving command validation to a host
+    /// that may supply extra commands. Never import file or process settings.
     pub fn load_keymap(&mut self, source: &str) -> Result<(), ConfigLoadError> {
         let layer = parse_source(source)?;
         (self.keys, self.component_keys) = resolve_keymaps(layer.keys);
+        self.editor.commands = layer
+            .commands
+            .map(|c| c.into_custom_commands())
+            .unwrap_or_default();
         Ok(())
     }
 

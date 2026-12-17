@@ -42,7 +42,7 @@ pub use catalog::{
     CommandAction, CommandArgs, TypableCommand, SHELL_ARGS, TYPABLE_COMMAND_LIST,
     TYPABLE_COMMAND_MAP,
 };
-pub use command_line::complete_command_args;
+pub use command_line::{complete_command_args, configured_steps};
 pub use completion::completion;
 pub use context::{Context, OnKeyCallback};
 pub use dap::{
